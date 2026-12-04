@@ -7,6 +7,7 @@ const fsp = fs.promises;
 const http = require('http');
 const https = require('https');
 const os = require('os');
+const { spawn } = require('child_process');
 
 // userData 폴더명을 'hada2'로 고정 — productName('하다')이 app.getName()을 바꿔도
 // 기존 데이터 경로(%APPDATA%\hada2\data.json)를 유지 (폴더판·설치판 데이터 공유)
@@ -114,6 +115,12 @@ ipcMain.handle('update:apply', async () => {
     return { ok: true };
   } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
 });
+// 설치본(패키지) 수동 업데이트: electron-updater로 확인 → 있으면 다운로드 후 재시작 안내창(checkForUpdatesManual).
+// 폴더 실행은 packaged:false를 돌려줘 렌더러가 기존 raw-파일 방식(update:check/apply)으로 폴백.
+ipcMain.handle('update:manual', async () => {
+  if (app.isPackaged) { try { checkForUpdatesManual(); } catch (_) {} return { ok: true, packaged: true }; }
+  return { ok: true, packaged: false };
+});
 
 let mainWindow = null;
 let revealMainWindow = null; // 현재 창의 '테마 적용 후 첫 표시' 함수 — ipc 'ui:themed' 수신 시 호출
@@ -134,6 +141,10 @@ function startAppServer() {
       try {
         let urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
         if (urlPath === '/') urlPath = '/index.html';
+        // 음악: 로컬 오디오 재생 페이지 + 캐시 오디오(Range 지원) 서빙
+        if (urlPath === '/ytplayer') { res.setHeader('Content-Type', 'text/html; charset=utf-8'); res.end('<!doctype html><meta charset="utf-8"><body style="margin:0;background:#000"><audio id="a"></audio></body>'); return; }
+        if (urlPath.indexOf('/ytaudio/') === 0) { serveYtAudio(req, res, urlPath.slice(9)); return; }
+        // (사용자 글꼴은 data: URL로 렌더러에 직접 전달 — 별도 서빙 라우트 불필요)
         // 경로 traversal 방지: root 밖 접근 차단
         const filePath = path.normalize(path.join(root, urlPath));
         if (!filePath.startsWith(root)) { res.statusCode = 403; res.end('forbidden'); return; }
@@ -260,6 +271,22 @@ function createWindow(useFileFallback) {
   mainWindow.on('maximize', sendMax);
   mainWindow.on('unmaximize', sendMax);
 
+  // 입력 포커스 버그 완화: 투명+프레임리스 창이 포커스를 얻어도 웹콘텐츠가 키 입력을 못 받는
+  // (커서 안 깜빡이고 타이핑 안 됨 → Alt+Tab로 고쳐지는) Chromium 이슈. 창이 포커스될 때마다
+  // 웹콘텐츠에 명시적으로 포커스를 넘겨 첫 클릭부터 입력되게 한다. best-effort.
+  const focusWebContents = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    try { mainWindow.webContents.focus(); } catch (_) {}
+  };
+  mainWindow.on('focus', () => {
+    focusWebContents();
+    // 투명+프레임리스 창은 show/focus 직후 동기 포커스가 유실될 수 있어 다음 틱에 한 번 더 — 첫 클릭 무입력 방지
+    setTimeout(focusWebContents, 0);
+  });
+  // 트레이/최소화 복귀(show·restore) 시에도 웹콘텐츠 포커스 확보 (focus 이벤트 누락 대비)
+  mainWindow.on('show', () => setTimeout(focusWebContents, 0));
+  mainWindow.on('restore', () => setTimeout(focusWebContents, 0));
+
   // 창 크기/위치 저장(리사이즈·이동 디바운스)
   mainWindow.on('resize', saveWindowStateDebounced);
   mainWindow.on('move', saveWindowStateDebounced);
@@ -277,6 +304,9 @@ function createWindow(useFileFallback) {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (winState.maximized) mainWindow.maximize();
     mainWindow.show();
+    try { mainWindow.focus(); } catch (_) {}        // 네이티브 창 포커스 먼저
+    focusWebContents();                              // 그 다음 웹콘텐츠 포커스 (첫 클릭 무입력 방지)
+    setTimeout(focusWebContents, 0);                 // 다음 틱 재확인 (동기 포커스 유실 대비)
   };
   revealMainWindow = reveal;
   revealTimer = setTimeout(reveal, 1500); // 안전망: 신호 유실(구버전 렌더러/init 예외)에도 창은 반드시 뜬다
@@ -496,6 +526,74 @@ ipcMain.handle('window:setUiScale', (_e, pct) => {
 // 렌더러가 저장된 테마·글씨·아이콘까지 적용을 마친 뒤 보내는 신호 → 이때 창을 처음 표시 (시작 깜빡임 제거)
 ipcMain.on('ui:themed', () => { if (revealMainWindow) revealMainWindow(); });
 
+// ---- 부팅 시 자동 실행 (Windows: 레지스트리 Run 등록) ----
+ipcMain.handle('app:setAutoLaunch', (_e, on) => {
+  try {
+    app.setLoginItemSettings({ openAtLogin: !!on });
+    return { ok: true, value: !!on };
+  } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+});
+ipcMain.handle('app:getAutoLaunch', () => {
+  try { return { ok: true, value: !!app.getLoginItemSettings().openAtLogin }; }
+  catch (e) { return { ok: false, value: false }; }
+});
+
+// ---- 사용자 글꼴 추가/목록/삭제 (userData/fonts 에 보관, /userfonts/ 로 서빙) ----
+const FONT_EXT = ['.ttf', '.otf', '.woff', '.woff2'];
+function fontsDir() { return path.join(app.getPath('userData'), 'fonts'); }
+function fontNameFromFile(file) { return String(file).replace(/\.[^.]+$/, ''); } // 확장자 제거 = 표시 이름
+const FONT_MIME = { '.ttf': 'font/ttf', '.otf': 'font/otf', '.woff': 'font/woff', '.woff2': 'font/woff2' };
+async function listFonts() {
+  try {
+    const dir = fontsDir();
+    const names = (await fsp.readdir(dir)).filter((f) => FONT_EXT.includes(path.extname(f).toLowerCase()));
+    const out = [];
+    for (const f of names) {
+      let dataUrl = '';
+      try { // 파일을 data: URL로 → 렌더러가 FontFace로 직접 로드(로컬 서버/경로 의존 제거)
+        const buf = await fsp.readFile(path.join(dir, f));
+        const mime = FONT_MIME[path.extname(f).toLowerCase()] || 'font/ttf';
+        dataUrl = `data:${mime};base64,${buf.toString('base64')}`;
+      } catch (_) {}
+      out.push({ name: fontNameFromFile(f), file: f, dataUrl });
+    }
+    return out;
+  } catch (_) { return []; }
+}
+ipcMain.handle('font:list', async () => ({ ok: true, fonts: await listFonts() }));
+ipcMain.handle('font:add', async () => {
+  const res = await dialog.showOpenDialog(mainWindow, {
+    title: '글꼴 추가',
+    properties: ['openFile'],
+    filters: [{ name: '글꼴', extensions: ['ttf', 'otf', 'woff', 'woff2'] }],
+  });
+  if (res.canceled || !res.filePaths || !res.filePaths[0]) return { ok: false, error: 'CANCELED' };
+  try {
+    const src = res.filePaths[0];
+    const ext = path.extname(src).toLowerCase();
+    if (!FONT_EXT.includes(ext)) return { ok: false, error: 'BAD_EXT' };
+    const base = path.basename(src, ext).replace(/[^0-9A-Za-z가-힣 _-]/g, '').trim() || 'font'; // 안전 문자만
+    const dir = fontsDir();
+    await fsp.mkdir(dir, { recursive: true });
+    let file = base + ext;
+    let n = 1;
+    while (true) { // 이름 충돌 시 번호 붙임
+      try { await fsp.access(path.join(dir, file)); file = `${base}-${n++}${ext}`; }
+      catch (_) { break; }
+    }
+    await fsp.copyFile(src, path.join(dir, file));
+    return { ok: true, name: fontNameFromFile(file), file };
+  } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+});
+ipcMain.handle('font:delete', async (_e, file) => {
+  try {
+    if (typeof file !== 'string' || !file) return { ok: false, error: 'BAD_FILE' };
+    const safe = path.basename(file); // traversal 차단
+    await fsp.unlink(path.join(fontsDir(), safe));
+    return { ok: true };
+  } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+});
+
 // ---- 외부 브라우저로 URL 열기 (유튜브 등) ----
 ipcMain.handle('open:external', async (_e, url) => {
   if (typeof url !== 'string' || !/^https?:\/\//.test(url)) return { ok: false, error: 'BAD_URL' };
@@ -558,6 +656,12 @@ const YT_ADSTRIP_JS = "(function(){" +
   //    (그 외엔 원본 그대로). 어떤 예외든 원본 반환 → 재생/파싱을 절대 깨지 않음(킬스위치 YT_AD_STRIP).
   "try{var _rj=Response.prototype.json;Response.prototype.json=function(){var s=this;return _rj.apply(this,arguments).then(function(j){try{if((s&&s.url&&s.url.indexOf('/youtubei/v1/player')!==-1)||isPR(j))strip(j);}catch(e){}return j;});};}catch(e){}" +
   "try{var _rt=Response.prototype.text;Response.prototype.text=function(){var s=this;return _rt.apply(this,arguments).then(function(t){try{if(s&&s.url&&s.url.indexOf('/youtubei/v1/player')!==-1){var j=JSON.parse(t);strip(j);return JSON.stringify(j);}}catch(e){}return t;});};}catch(e){}" +
+  // ③ XHR 경로: 이전/다음으로 넘긴 곡(loadVideoById=SPA 전환)의 플레이어 응답은 XHR로 올 수 있어
+  //    fetch 훅을 안 거침 → 그 곡 미드롤 광고가 살아남음. open에서 URL 기록 후, responseText/response
+  //    접근자를 래핑해 /youtubei/v1/player 응답을 '읽는 시점'에 광고 필드 삭제(그 외/예외는 원본 그대로).
+  "try{var _xo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){try{this.__ytu=u;}catch(e){}return _xo.apply(this,arguments);};}catch(e){}" +
+  "try{var _dt=Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype,'responseText');if(_dt&&_dt.get){Object.defineProperty(XMLHttpRequest.prototype,'responseText',{configurable:true,get:function(){var t=_dt.get.call(this);try{if(this.__ytu&&(''+this.__ytu).indexOf('/youtubei/v1/player')!==-1){var j=JSON.parse(t);strip(j);return JSON.stringify(j);}}catch(e){}return t;}});}}catch(e){}" +
+  "try{var _dr=Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype,'response');if(_dr&&_dr.get){Object.defineProperty(XMLHttpRequest.prototype,'response',{configurable:true,get:function(){var r=_dr.get.call(this);try{if(this.__ytu&&(''+this.__ytu).indexOf('/youtubei/v1/player')!==-1){if(typeof r==='string'){var j=JSON.parse(r);strip(j);return JSON.stringify(j);}if(r&&typeof r==='object'){strip(r);}}}catch(e){}return r;}});}}catch(e){}" +
   "window.__adStripNet=true;" +
   "})();";
 // 프리로드 파일을 userData에 런타임 생성 — UP_FILES(자체 업데이트 파일 목록)에 새 파일을 추가하면
@@ -605,6 +709,13 @@ function ytPlayJs(vol, want) {
         "if(s){s.click();}" +
         "var oc=document.querySelector('.ytp-ad-overlay-close-button,.ytp-ad-overlay-close-container button');if(oc){oc.click();}" + // 오버레이/배너 광고 닫기 (본곡 재생 중에도 안전)
         "if(adp && av&&av.duration&&isFinite(av.duration)){av.currentTime=av.duration;}" + // 확정 광고(getAdState===1)에서만 빨리감기 — ad-showing 클래스만으론 본곡을 끝내지 않음
+      "}" +
+      // keep-alive: 유튜브가 오래 재생 후 "계속 시청하시겠습니까?"로 멋대로 일시정지하면 다이얼로그를 닫고
+      // 재생을 되살린다. 사용자가 앱에서 일시정지(__ytwant=false)한 경우엔 건드리지 않음(존중).
+      // 곡 종료(av.ended)·확정 광고(adp) 구간은 제외 → 다음곡 진행/광고 빨리감기와 충돌 없음.
+      "if(window.__ytwant!==false){" +
+        "try{var cd=document.querySelector('.ytp-confirm-dialog button,tp-yt-paper-button#confirm-button,yt-confirm-dialog-renderer #confirm-button,#confirm-button');if(cd){cd.click();}}catch(e){}" +
+        "try{if(av&&av.paused&&!av.ended&&!adp){av.play&&av.play();}}catch(e){}" +
       "}" +
     "}catch(e){}},400);}" +
     "})();";
@@ -705,18 +816,238 @@ ipcMain.handle('youtube:playlist', async (_e, listId) => {
     try { if (win && !win.isDestroyed()) win.destroy(); } catch (_) {} // 임시 창 누수 = 조용한 메모리/CPU 낭비 — 반드시 파괴
   }
 });
-ipcMain.handle('youtube:play', async (_e, url) => {
-  if (typeof url !== 'string' || !/^https:\/\/(www\.)?youtube\.com\//.test(url)) {
-    return { ok: false, error: 'BAD_URL' };
-  }
+// ======================================================================
+// 광고 '완전 차단' 경로: yt-dlp로 오디오 스트림 URL만 뽑아 <audio>로 직접 재생.
+// 유튜브 재생 페이지를 안 열어 광고가 원천적으로 없음 + 멈춤/무음/드리프트 로직 불필요.
+// 추출 실패/미준비 시 기존 youtube.com 방식(startPagePlayback)으로 자동 폴백 → 음악이 완전히 죽지 않음.
+// ======================================================================
+let ytMode = 'page';        // 'audio'=스트림 직접재생 / 'page'=기존 youtube.com 방식(폴백)
+let ytDlpPath = null;       // userData/yt-dlp.exe (준비되면 세팅)
+let ytDlpDownloading = false; // 다운로드 진행 중 플래그(중복 방지)
+let ytAudioHtmlPath = null; // userData/yt-audio.html
+let ytStreamGen = 0;        // 오디오 추출 세대 — 느린 추출이 새 곡 요청을 덮어쓰지 않게
+let ytCurrentVideoId = '';  // 현재 오디오 모드로 재생 중인 videoId (스트림 만료 재추출용)
+let ytAudioRetried = false; // 재생 에러 시 1회 폴백 플래그
+let ytCurrentUrl = '';      // 현재 오디오 모드 곡의 youtube watch url (재생 에러 시 페이지 폴백용)
+
+function ytDlpFile() { return path.join(app.getPath('userData'), 'yt-dlp.exe'); }
+// yt-dlp.exe가 이미 있으면(1MB 이상) 동기적으로 경로 확정
+function ytDlpReadySync() {
+  if (ytDlpPath) return ytDlpPath;
+  try { const f = ytDlpFile(); if (fs.existsSync(f) && fs.statSync(f).size > 1000000) { ytDlpPath = f; return f; } } catch (_) {}
+  return null;
+}
+// 없으면 공식 릴리스에서 1회 다운로드(best-effort). 리다이렉트 추적, 원자적 rename. 실패는 조용히(→폴백).
+function ensureYtDlpAsync() {
+  if (ytDlpReadySync() || ytDlpDownloading || process.platform !== 'win32') return;
+  ytDlpDownloading = true;
+  const f = ytDlpFile();
+  const tmp = f + '.download';
+  const get = (u, depth) => {
+    if (depth > 5) { ytDlpDownloading = false; return; }
+    https.get(u, { headers: { 'User-Agent': 'hada2' } }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) { res.resume(); get(res.headers.location, depth + 1); return; }
+      if (res.statusCode !== 200) { res.resume(); ytDlpDownloading = false; return; }
+      let out;
+      try { out = fs.createWriteStream(tmp); } catch (_) { ytDlpDownloading = false; return; }
+      res.pipe(out);
+      out.on('finish', () => out.close(() => {
+        try { fs.renameSync(tmp, f); ytDlpPath = f; } catch (_) {}
+        ytDlpDownloading = false;
+      }));
+      out.on('error', () => { try { fs.unlinkSync(tmp); } catch (_) {} ytDlpDownloading = false; });
+    }).on('error', () => { ytDlpDownloading = false; });
+  };
+  get('https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe', 0);
+}
+// videoId → 직접 재생 가능한 오디오 스트림 URL (실패 시 null). 15s 타임아웃.
+function resolveAudioUrl(videoId) {
+  return new Promise((resolve) => {
+    if (!ytDlpPath || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) { resolve(null); return; }
+    let out = '', done = false;
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    try {
+      const cp = spawn(ytDlpPath, [
+        '-f', 'bestaudio[ext=m4a]/bestaudio[protocol^=http]/bestaudio',
+        '-g', '--no-playlist', '--no-warnings', '--no-check-certificate',
+        '--', 'https://www.youtube.com/watch?v=' + videoId,
+      ], { windowsHide: true });
+      const to = setTimeout(() => { try { cp.kill(); } catch (_) {} finish(null); }, 15000);
+      cp.stdout.on('data', (d) => { out += d.toString(); });
+      cp.on('error', () => { clearTimeout(to); finish(null); });
+      cp.on('close', (code) => {
+        clearTimeout(to);
+        const u = out.split(/\r?\n/).map((s) => s.trim()).find((s) => /^https:\/\//.test(s));
+        finish(code === 0 && u ? u : null);
+      });
+    } catch (_) { finish(null); }
+  });
+}
+// ---- 로컬 오디오 캐시 (yt-dlp로 파일로 받아 로컬 재생 → 100% 안정적, 광고 0) ----
+function ytCacheDir() { const d = path.join(app.getPath('userData'), 'ytcache'); try { fs.mkdirSync(d, { recursive: true }); } catch (_) {} return d; }
+function cachedAudioPath(videoId) {
   try {
-    setupYtSession();
-    // 요청 영상 ID를 loadURL 전에 기억 (내비게이션 가드 기준값)
-    const m = url.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
-    ytExpectedId = m ? m[1] : '';
-    ytEndedSent = false;
-    ytWantPlaying = true; // 새 곡은 항상 재생 — loadURL 전에 게이트를 열어 이후 주입(ytPlayJs)이 play() 하게
-    const freshWindow = (!ytWindow || ytWindow.isDestroyed());
+    if (!/^[a-zA-Z0-9_-]{11}$/.test(videoId)) return null;
+    const d = ytCacheDir();
+    const hit = fs.readdirSync(d).find((f) => f.indexOf(videoId + '.') === 0);
+    return hit ? path.join(d, hit) : null;
+  } catch (_) { return null; }
+}
+function cleanupYtCache() {
+  try {
+    const d = ytCacheDir();
+    const files = fs.readdirSync(d).map((f) => { try { return { f, t: fs.statSync(path.join(d, f)).mtimeMs }; } catch (_) { return { f, t: 0 }; } }).sort((a, b) => b.t - a.t);
+    for (const x of files.slice(20)) { try { fs.unlinkSync(path.join(d, x.f)); } catch (_) {} }
+  } catch (_) {}
+}
+// videoId → 로컬 오디오 파일 경로 (캐시 우선, 없으면 yt-dlp 다운로드). 실패 시 null.
+function downloadAudio(videoId) {
+  return new Promise((resolve) => {
+    if (!ytDlpPath || !/^[a-zA-Z0-9_-]{11}$/.test(videoId)) { resolve(null); return; }
+    const cached = cachedAudioPath(videoId);
+    if (cached) { resolve(cached); return; }
+    const outTmpl = path.join(ytCacheDir(), videoId + '.%(ext)s');
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; resolve(v); } };
+    try {
+      const cp = spawn(ytDlpPath, [
+        '-f', 'bestaudio[ext=m4a]/bestaudio', '-o', outTmpl,
+        '--no-playlist', '--no-part', '--force-overwrites', '--no-warnings', '--no-check-certificate',
+        '--', 'https://www.youtube.com/watch?v=' + videoId,
+      ], { windowsHide: true });
+      const to = setTimeout(() => { try { cp.kill(); } catch (_) {} }, 40000);
+      cp.on('error', () => { clearTimeout(to); finish(null); });
+      cp.on('close', (code) => {
+        clearTimeout(to);
+        const pth = cachedAudioPath(videoId);
+        if (code === 0 && pth) { cleanupYtCache(); finish(pth); }
+        else { if (pth) { try { fs.unlinkSync(pth); } catch (_) {} } finish(null); } // 실패 시 부분파일 제거
+      });
+    } catch (_) { finish(null); }
+  });
+}
+// 로컬 캐시 오디오를 http 서버로 Range(206) 지원 스트리밍 (seek 안정)
+function serveYtAudio(req, res, videoId) {
+  try {
+    const file = cachedAudioPath(videoId);
+    if (!file) { res.statusCode = 404; res.end('no'); return; }
+    const total = fs.statSync(file).size;
+    const ext = path.extname(file).toLowerCase();
+    const ctype = ext === '.webm' ? 'audio/webm' : (ext === '.m4a' || ext === '.mp4') ? 'audio/mp4' : (ext === '.opus' || ext === '.ogg') ? 'audio/ogg' : 'audio/mpeg';
+    res.setHeader('Content-Type', ctype);
+    res.setHeader('Accept-Ranges', 'bytes');
+    const range = req.headers.range;
+    if (range) {
+      const mm = /bytes=(\d*)-(\d*)/.exec(range);
+      let start = mm && mm[1] ? parseInt(mm[1], 10) : 0;
+      let end = mm && mm[2] ? parseInt(mm[2], 10) : total - 1;
+      if (!isFinite(start) || start < 0) start = 0;
+      if (!isFinite(end) || end >= total) end = total - 1;
+      if (start > end) { res.statusCode = 416; res.setHeader('Content-Range', 'bytes */' + total); res.end(); return; }
+      res.statusCode = 206;
+      res.setHeader('Content-Range', 'bytes ' + start + '-' + end + '/' + total);
+      res.setHeader('Content-Length', (end - start + 1));
+      fs.createReadStream(file, { start, end }).pipe(res);
+    } else {
+      res.setHeader('Content-Length', total);
+      fs.createReadStream(file).pipe(res);
+    }
+  } catch (_) { try { res.statusCode = 500; res.end('err'); } catch (__) {} }
+}
+// 로컬 http 오디오 URL을 <audio>에 물려 재생
+function playLocalAudio(src) {
+  const safe = String(src).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  return ytExec("(function(){try{var a=document.getElementById('a');if(!a)return;a.src='" + safe + "';a.volume=" + ytVolume + ";" + (ytWantPlaying ? "a.play&&a.play();" : "") + "}catch(e){}})();");
+}
+// <audio> 재생용 로컬 페이지 1회 생성
+function ensureYtAudioHtml() {
+  if (ytAudioHtmlPath) return ytAudioHtmlPath;
+  try {
+    const f = path.join(app.getPath('userData'), 'yt-audio.html');
+    fs.writeFileSync(f, '<!doctype html><html><head><meta charset="utf-8"></head>' +
+      '<body style="margin:0;background:#000"><audio id="a"></audio></body></html>', 'utf8');
+    ytAudioHtmlPath = f;
+  } catch (_) { ytAudioHtmlPath = null; }
+  return ytAudioHtmlPath;
+}
+// 스트림 URL을 <audio>에 물려 재생 (선택적으로 시작 위치 at초). URL은 안전 이스케이프 후 삽입.
+function playAudioStream(streamUrl, at) {
+  const safe = String(streamUrl).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  const pos = (typeof at === 'number' && at > 0) ? at : 0;
+  return ytExec("(function(){try{var a=document.getElementById('a');if(!a)return;" +
+    "a.src='" + safe + "';a.volume=" + ytVolume + ";" +
+    (pos ? "a.currentTime=" + pos + ";" : "") +
+    (ytWantPlaying ? "a.play&&a.play();" : "") + "}catch(e){}})();");
+}
+// 오디오 모드 시작 — 모드가 다르거나 창이 없으면 <audio> 페이지로 새 창을 띄운다.
+function startAudioPlayback(videoId, url) {
+  stopYtPoll();
+  ytCurrentVideoId = videoId;
+  ytCurrentUrl = url || '';
+  ytAudioRetried = false;
+  ytEndedSent = false;
+  ytWantPlaying = true;
+  const base = appBaseUrl || 'http://127.0.0.1:47821';
+  const src = base + '/ytaudio/' + videoId;
+  const needNew = (!ytWindow || ytWindow.isDestroyed() || ytMode !== 'audio');
+  if (needNew) {
+    if (ytWindow && !ytWindow.isDestroyed()) { try { ytWindow.destroy(); } catch (_) {} }
+    ytWindow = new BrowserWindow({
+      width: 480, height: 120, show: false, title: '음악 재생', backgroundColor: '#000000',
+      webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false, partition: 'ytmusic' },
+    });
+    ytWindow.on('closed', () => { ytWindow = null; stopYtPoll(); });
+    ytMode = 'audio';
+    // 페이지와 오디오를 같은 http origin(로컬서버)에서 로드 → 크로스스킴/믹스콘텐츠 없이 안정 재생 + Range seek
+    const loaded = ytWindow.loadURL(base + '/ytplayer');
+    loaded.then(() => playLocalAudio(src)).catch(() => {});
+  } else {
+    ytMode = 'audio';
+    playLocalAudio(src);
+  }
+  try { ytMutedState = null; if (ytWindow) ytWindow.webContents.setAudioMuted(false); ytMutedState = false; } catch (_) {}
+  startAudioPoll();
+  return { ok: true };
+}
+// 오디오 모드 폴링(경량): 진행바 전송 + 종료 감지 + 스트림 에러 시 1회 재추출(만료 대비). 광고/드리프트/음소거 없음.
+function startAudioPoll() {
+  stopYtPoll();
+  const tick = async () => {
+    if (!ytWindow || ytWindow.isDestroyed()) { stopYtPoll(); return; }
+    try {
+      const st = await ytWindow.webContents.executeJavaScript(
+        "(function(){var a=document.getElementById('a');if(!a)return null;" +
+        "return {ended:!!a.ended,d:a.duration||0,ct:a.currentTime||0,paused:!!a.paused,err:!!a.error};})();"
+      );
+      if (!st) return;
+      if (st.d > 0 && mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('youtube:progress', st.ct || 0, st.d || 0);
+      // 재생 에러(로컬파일이라 드묾) → 그 곡을 예전 방식(youtube.com)으로 폴백 → 노래는 무조건 나오게
+      if (st.err && !ytAudioRetried && ytCurrentUrl) {
+        ytAudioRetried = true;
+        stopYtPoll();
+        startPagePlayback(ytCurrentUrl);
+        return;
+      }
+      if ((st.ended || st.err) && !ytEndedSent && st.d > 0) {
+        ytEndedSent = true;
+        stopYtPoll();
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('youtube:ended');
+      }
+    } catch (_) { /* 로드 중 등은 무시 */ }
+  };
+  ytPoll = setInterval(tick, 250);
+  tick();
+}
+// 기존 youtube.com 방식(폴백) — 광고 best-effort. 오디오 추출이 안 될 때만 사용.
+function startPagePlayback(url) {
+  setupYtSession();
+  const m = url.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+  ytExpectedId = m ? m[1] : '';
+  ytEndedSent = false;
+  ytWantPlaying = true; // 새 곡은 항상 재생 — loadURL 전에 게이트를 열어 이후 주입(ytPlayJs)이 play() 하게
+  const freshWindow = (!ytWindow || ytWindow.isDestroyed() || ytMode !== 'page');
+  if (ytMode !== 'page' && ytWindow && !ytWindow.isDestroyed()) { try { ytWindow.destroy(); } catch (_) {} ytWindow = null; }
+  ytMode = 'page';
     if (freshWindow) {
       const ytPre = ensureYtPreload();
       ytWindow = new BrowserWindow({
@@ -766,7 +1097,9 @@ ipcMain.handle('youtube:play', async (_e, url) => {
     }
     // 로드 즉시 전체 음소거 → 프리롤/미드롤 광고·엉뚱한 곡 소리 원천 차단.
     // 폴링이 "지정 영상이 광고 없이 재생 중"임을 확인하면 해제.
-    try { ytWindow.webContents.setAudioMuted(true); } catch (_) {}
+    // 새 창은 unmuted로 시작 → 상태 추적을 리셋해 이 음소거가 반드시 적용되게(중복억제와 무관하게).
+    ytMutedState = null;
+    ytSetMuted(true);
     // 전체 로드를 await 하지 않음 — 추천/댓글/썸네일까지 1~3s인데 플레이어는 그 전에 뜬다.
     // 렌더러는 play()의 반환값을 쓰지 않으므로(fire-and-forget) 실패는 로그만.
     ytNavGen++;
@@ -793,7 +1126,27 @@ ipcMain.handle('youtube:play', async (_e, url) => {
       doFullLoad();
     }
     startYtPoll(); // 즉시 시작 (음소거 제어 + 드리프트/종료 감지) — 준비되는 순간 소리가 난다
-    return { ok: true };
+  return { ok: true };
+}
+// youtube:play 디스패처 — 오디오 스트림 직접재생(광고 0) 우선, 준비 안 됐거나 추출 실패면 기존 방식 폴백.
+ipcMain.handle('youtube:play', async (_e, url) => {
+  if (typeof url !== 'string' || !/^https:\/\/(www\.)?youtube\.com\//.test(url)) return { ok: false, error: 'BAD_URL' };
+  try {
+    setupYtSession();
+    const m = url.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
+    const videoId = m ? m[1] : '';
+    ytStreamGen++;
+    const sgen = ytStreamGen;
+    if (videoId) {
+      if (ytDlpReadySync()) {
+        const file = await downloadAudio(videoId); // 로컬로 받아 재생(광고 0) — 실패면 아래 페이지 폴백
+        if (sgen !== ytStreamGen) return { ok: true }; // 다운로드 중 다른 곡 요청됨 → 폐기
+        if (file) return startAudioPlayback(videoId, url);
+      } else {
+        ensureYtDlpAsync(); // 백그라운드로 yt-dlp 받기 — 이번 곡은 페이지 폴백으로 재생
+      }
+    }
+    return startPagePlayback(url); // 폴백: 기존 youtube.com 방식
   } catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
 });
 // 250ms 폴링(첫 틱은 즉시): 플레이어 API로 광고/현재 영상ID/종료를 확인해
@@ -806,7 +1159,20 @@ let ytPoll = null;
 let ytMuteStreak = 0;  // 음소거 게이트 히스테리시스: 광고/다른곡이 연속 확인될 때만 음소거(순간 오탐 무시)
 let ytUnmuteWait = 0;  // 초반 풀볼륨 구간 음소거 유지 카운터(volume이 사용자값으로 내려올 때까지, 상한 3틱)
 let ytNoVidStreak = 0; // video_id 미확정(플레이어 초기화 중) 연속 틱 수 — 조건 충족 2틱이면 조기 해제
-function stopYtPoll() { if (ytPoll) { clearInterval(ytPoll); ytPoll = null; } ytMuteStreak = 0; ytUnmuteWait = 0; ytNoVidStreak = 0; }
+let ytSongOkStreak = 0; // 요청 곡 확인(vidOk)+확정광고 아님 연속 틱 — 3틱이면 배너광고(adc) 있어도 강제 음소거 해제(무음 stuck 방지)
+let ytAdSeenCooldown = 0; // 최근 광고신호(adp/adc) 관측 후 남은 유예 틱 — >0이면 drift→ended 판정 보류(광고발 id 불일치가 곡을 죽이지 않게)
+let ytMutedState = null; // 마지막으로 적용한 음소거 상태(null=미상) — 값이 바뀔 때만 setAudioMuted 호출(중복 호출 오디오 자극 방지)
+// 정상 재생 중 매 틱(0.25s) setAudioMuted(false)를 반복 호출하면 오디오 파이프라인이 주기적으로 튈 수 있어,
+// 상태가 실제로 바뀔 때만 호출한다. 새 창은 unmuted로 시작하므로 youtube:play에서 ytMutedState=null로 리셋.
+function ytSetMuted(on) {
+  try {
+    if (!ytWindow || ytWindow.isDestroyed()) return;
+    if (ytMutedState === on) return;
+    ytMutedState = on;
+    ytWindow.webContents.setAudioMuted(on);
+  } catch (_) {}
+}
+function stopYtPoll() { if (ytPoll) { clearInterval(ytPoll); ytPoll = null; } ytMuteStreak = 0; ytUnmuteWait = 0; ytNoVidStreak = 0; ytSongOkStreak = 0; ytAdSeenCooldown = 0; }
 function startYtPoll() {
   stopYtPoll();
   const tick = async () => {
@@ -836,17 +1202,27 @@ function startYtPoll() {
       // adc=ad-showing 클래스만(오버레이/배너 광고는 본곡이 재생 중에도 붙음 → 음소거하면 곡 중간 무음).
       // 본곡 확인(요청 ID 일치 + 재생 중 + 확정광고 아님) 시에만 adc를 무시. 불확실하면 항상 음소거.
       const vidOk = !!(ytExpectedId && st.vid === ytExpectedId);
+      // 광고 유예 카운터: adp/adc가 보이면 세팅, 아니면 감소. >0이면 drift→ended 판정 보류(광고발 순간 id 불일치가 곡을 죽이지 않게).
+      if (st.adp || st.adc) ytAdSeenCooldown = 8; else if (ytAdSeenCooldown > 0) ytAdSeenCooldown--;
+      // 음소거 안전망: 요청 곡 확인 + 확정광고(adp) 아님이 연속되면, 배너광고(adc)가 붙어 있어도 본곡으로 보고 음소거 해제.
+      // (adp=확정광고 중엔 songSafe=false → streak 리셋 → 계속 음소거. 광고 소리는 안 샌다.)
+      const songSafe = !!(vidOk && !st.adp);
+      if (songSafe) ytSongOkStreak++; else ytSongOkStreak = 0;
+      const songConfirmed = ytSongOkStreak >= 3;
       const overlayOnly = !!(st.adc && !st.adp && vidOk && st.playing);
-      const adBlock = !!(st.adp || (st.adc && !overlayOnly));
+      const adBlock = !!(st.adp || (st.adc && !overlayOnly && !songConfirmed));
       const positived = ytExpectedId ? (st.vid === ytExpectedId && !adBlock) : (!!st.vid && !adBlock);
       const tooLoud = (typeof st.vol === 'number') && (st.vol > ytVolume + 0.03);
-      if (adBlock) { ytMuteStreak = 0; ytUnmuteWait = 0; ytNoVidStreak = 0; try { ytWindow.webContents.setAudioMuted(true); } catch (_) {} }
+      if (adBlock) { ytMuteStreak = 0; ytUnmuteWait = 0; ytNoVidStreak = 0; ytSetMuted(true);
+        // 확정광고면 그 틱에 즉시 스킵 시도(스킵버튼+빨리감기) — __adskip(400ms)보다 빠르게 무음 구간 단축. adp 한정이라 본곡 안전.
+        if (st.adp) ytExec("(function(){try{var s=document.querySelector('.ytp-ad-skip-button,.ytp-ad-skip-button-modern,.ytp-skip-ad-button,.ytp-ad-skip-button-container button,.ytp-ad-skip-button-slot button');if(s)s.click();var p=document.querySelector('.html5-video-player');var av=p?p.querySelector('video'):document.querySelector('video');if(av&&av.duration&&isFinite(av.duration))av.currentTime=av.duration;}catch(e){}})();");
+      }
       else if (positived) {
         ytNoVidStreak = 0;
         if (tooLoud && ytUnmuteWait < 3) { ytUnmuteWait++; } // 초반 풀볼륨 구간은 음소거 유지(큰 소리 감춤), 상한 3틱
-        else { ytMuteStreak = 0; ytUnmuteWait = 0; try { ytWindow.webContents.setAudioMuted(false); } catch (_) {} }
+        else { ytMuteStreak = 0; ytUnmuteWait = 0; ytSetMuted(false); }
       }
-      else if (drift) { ytUnmuteWait = 0; ytNoVidStreak = 0; ytMuteStreak++; if (ytMuteStreak >= 2) { try { ytWindow.webContents.setAudioMuted(true); } catch (_) {} } }
+      else if (drift) { ytUnmuteWait = 0; ytNoVidStreak = 0; ytMuteStreak++; if (ytMuteStreak >= 2) { ytSetMuted(true); } }
       else {
         // video_id 미확정(플레이어 초기화 중). 조기 해제: 요청 watch URL(lv 일치) + 실제 재생 중
         // + 광고 신호 없음 + loadURL 커밋 후(!ytNavPending — 같은 곡 연타 시 이전 문서 잔상 소리 방지)
@@ -857,12 +1233,13 @@ function startYtPoll() {
         if (!st.vid && st.playing && rightPage && !ytNavPending) {
           ytNoVidStreak++;
           if (tooLoud && ytUnmuteWait < 3) { ytUnmuteWait++; }
-          else if (ytNoVidStreak >= 2) { ytUnmuteWait = 0; try { ytWindow.webContents.setAudioMuted(false); } catch (_) {} }
+          else if (ytNoVidStreak >= 2) { ytUnmuteWait = 0; ytSetMuted(false); }
         } else { ytNoVidStreak = 0; ytUnmuteWait = 0; }
       }
-      // 드리프트 종료·다음곡은 '비광고 + 연속 3틱' 확인 시에만 — 광고 순간의 일시적 video_id 불일치 오탐 방지.
+      // 드리프트 종료·다음곡은 '비광고 + 연속 6틱(~1.5s) + 최근 광고신호 없음(cooldown=0)' 확인 시에만 —
+      // 광고·버퍼링 순간의 일시적 video_id 불일치가 곡을 죽이지 않게(오종료 방지). autonav 꺼져 있어 진짜 드리프트는 드묾.
       // ytNavPending(자체 loadURL 커밋 전)엔 이전 문서를 보고 있으므로 판정하지 않음.
-      if (drift && !adBlock && ytMuteStreak >= 3 && !ytEndedSent && !ytNavPending) {
+      if (drift && !adBlock && ytMuteStreak >= 6 && ytAdSeenCooldown === 0 && !ytEndedSent && !ytNavPending) {
         ytEndedSent = true;
         stopYtPoll();
         ytExec("var v=document.querySelector('video'); v&&v.pause();");
@@ -893,8 +1270,18 @@ function ytExec(js) {
 }
 // 일시정지에 '기억'을 부여: 플래그를 메인(ytWantPlaying)과 페이지(__ytwant) 양쪽에 심어
 // 뒤늦은 dom-ready/did-finish-load 재주입·__ytboot 재시도의 play()가 재생을 되살리지 않게 한다.
-ipcMain.handle('youtube:pause', async () => { ytWantPlaying = false; await ytExec("window.__ytwant=false; var v=document.querySelector('video'); v&&v.pause();"); return { ok: true }; });
-ipcMain.handle('youtube:resume', async () => { ytWantPlaying = true; await ytExec("window.__ytwant=true; var v=document.querySelector('video'); v&&v.play&&v.play();"); return { ok: true }; });
+ipcMain.handle('youtube:pause', async () => {
+  ytWantPlaying = false;
+  if (ytMode === 'audio') await ytExec("(function(){var a=document.getElementById('a');a&&a.pause&&a.pause();})();");
+  else await ytExec("window.__ytwant=false; var v=document.querySelector('video'); v&&v.pause();");
+  return { ok: true };
+});
+ipcMain.handle('youtube:resume', async () => {
+  ytWantPlaying = true;
+  if (ytMode === 'audio') await ytExec("(function(){var a=document.getElementById('a');a&&a.play&&a.play();})();");
+  else await ytExec("window.__ytwant=true; var v=document.querySelector('video'); v&&v.play&&v.play();");
+  return { ok: true };
+});
 ipcMain.handle('youtube:stop', async () => {
   stopYtPoll();
   if (ytWindow && !ytWindow.isDestroyed()) ytWindow.close();
@@ -906,7 +1293,8 @@ ipcMain.handle('youtube:setVolume', async (_e, v) => {
   const n = Number(v);
   if (!Number.isFinite(n)) return { ok: false, error: 'BAD_VOLUME' };
   ytVolume = Math.max(0, Math.min(100, Math.round(n))) / 100;
-  await ytExec("window.__ytvol=" + ytVolume + "; if(window.__setvol){window.__setvol();} else {var v=document.querySelector('video'); if(v){v.volume=" + ytVolume + ";}}");
+  if (ytMode === 'audio') await ytExec("(function(){var a=document.getElementById('a');if(a)a.volume=" + ytVolume + ";})();");
+  else await ytExec("window.__ytvol=" + ytVolume + "; if(window.__setvol){window.__setvol();} else {var v=document.querySelector('video'); if(v){v.volume=" + ytVolume + ";}}");
   return { ok: true };
 });
 // 현재 곡의 특정 구간(초)으로 이동 (진행바 드래그) — 0~duration으로 클램프.
@@ -914,9 +1302,14 @@ ipcMain.handle('youtube:setVolume', async (_e, v) => {
 ipcMain.handle('youtube:seek', async (_e, sec) => {
   const n = Number(sec);
   if (!Number.isFinite(n) || n < 0) return { ok: false, error: 'BAD_SEC' };
-  await ytExec("(function(){try{var v=document.querySelector('video');" +
-    "if(v&&isFinite(v.duration)&&v.duration>0){v.currentTime=Math.max(0,Math.min(" + n + ",v.duration));" +
-    "if(window.__ytwant!==false){v.play&&v.play();}}}catch(e){}})();");
+  if (ytMode === 'audio') {
+    await ytExec("(function(){try{var a=document.getElementById('a');if(a&&isFinite(a.duration)&&a.duration>0){" +
+      "a.currentTime=Math.max(0,Math.min(" + n + ",a.duration));" + (ytWantPlaying ? "a.play&&a.play();" : "") + "}}catch(e){}})();");
+  } else {
+    await ytExec("(function(){try{var v=document.querySelector('video');" +
+      "if(v&&isFinite(v.duration)&&v.duration>0){v.currentTime=Math.max(0,Math.min(" + n + ",v.duration));" +
+      "if(window.__ytwant!==false){v.play&&v.play();}}}catch(e){}})();");
+  }
   return { ok: true };
 });
 

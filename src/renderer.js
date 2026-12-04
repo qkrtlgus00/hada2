@@ -57,9 +57,15 @@ let prefs = {
   notifyDeadlines: true,
   deadlineNotifyTime: '09:00', // 마감 알림 시각(HH:MM) — 전날·당일 이 시각에
   hideStickerTools: false, // 켜면 스티커 클릭 시 버튼 툴바(잠금·투명·앞·뒤·×) 안 뜸
+  autoLaunch: false, // 켜면 윈도우 부팅 시 앱 자동 실행
+  autoCarry: true, // 켜면 미완료 할일을 다음 날 자동으로 오늘로 미룸(끄면 그 날짜에 그대로 둠)
+  activeFont: '', // 사용자 지정 앱 글꼴 이름 ('' = 기본 번들 글꼴)
+  weekStart: 1, // 주 시작 요일 (1=월요일 기본, 0=일요일)
   manual: { ledger: false, works: false },
   workFilter: 'month', // 작업 관리 필터: 'all' | 'week' | 'month'
   hideDoneWorks: false, // 켜면 작업 관리 목록에서 완료 항목을 숨김(집계는 그대로 유지)
+  customPresets: [], // 꾸미기 사용자 프리셋 (최대 9) [{name, colors, stickers, banner, bannerCfg}]
+  achieveCollapsed: false, // 투두 '한달기록' 카드 접힘 상태
 };
 let miniMonth = new Date(); // 미니 달력이 보는 달
 let weekStart = startOfWeek(new Date()); // 현재 보는 주의 월요일
@@ -74,9 +80,10 @@ let firedReminders = {}; // 이미 발송한 알림 { key: 발송시각(ms) } �
 let reminderTimer = null;
 
 // ===================== 날짜/시간 유틸 (순수 함수) =====================
-function startOfWeek(date) {
+function startOfWeek(date, ws) {
+  if (ws == null) ws = (prefs && typeof prefs.weekStart === 'number') ? prefs.weekStart : 1; // 미지정 시 설정값(기본 월)
   const d = new Date(date.getFullYear(), date.getMonth(), date.getDate());
-  const day = (d.getDay() + 6) % 7; // Mon=0 … Sun=6
+  const day = (d.getDay() - ws + 7) % 7; // 시작 요일 기준 0..6
   d.setDate(d.getDate() - day);
   return d;
 }
@@ -199,9 +206,11 @@ const ICONS = {
   chevronRight: '<path d="M9 5l7 7-7 7"/>',
   skipPrev: '<path d="M7 6v12"/><path d="M19 6 10 12l9 6z"/>',
   skipNext: '<path d="M17 6v12"/><path d="M5 6l9 6-9 6z"/>',
+  grip: '<path d="M9 6h.01M9 12h.01M9 18h.01M15 6h.01M15 12h.01M15 18h.01"/>',
   play: '<path d="M7 5l12 7-12 7z"/>',
   panel: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
   sticker: '<path d="M4 4h10a6 6 0 0 1 6 6v0l-10 10H4z"/><path d="M14 20a6 6 0 0 0 6-6h-4a2 2 0 0 0-2 2z"/>',
+  palette: '<path d="M12 3a9 9 0 1 0 0 18 2 2 0 0 0 2-2 2 2 0 0 1 2-2h1.5a3.5 3.5 0 0 0 3.5-3.5C21 6.8 17 3 12 3Z"/><circle cx="7.5" cy="11" r="1.1"/><circle cx="12" cy="7.5" r="1.1"/><circle cx="16.5" cy="11" r="1.1"/>',
 };
 function icon(name) {
   const p = ICONS[name];
@@ -274,10 +283,11 @@ function parseYouTube(url) {
 }
 
 // ---- 대시보드/가계부/마감/습관 순수 헬퍼 ----
-// 월간 달력 그리드: 월요일 시작 6주(42칸) 날짜 배열
-function monthGrid(year, month /* 0-based */) {
+// 월간 달력 그리드: 주 시작요일(ws, 기본 월) 기준 6주(42칸) 날짜 배열
+function monthGrid(year, month /* 0-based */, ws) {
+  if (ws == null) ws = (prefs && typeof prefs.weekStart === 'number') ? prefs.weekStart : 1;
   const first = new Date(year, month, 1);
-  const startDow = (first.getDay() + 6) % 7; // Mon=0
+  const startDow = (first.getDay() - ws + 7) % 7; // 시작요일 기준 0..6
   const cells = [];
   const startDate = new Date(year, month, 1 - startDow);
   for (let i = 0; i < 42; i++) {
@@ -285,6 +295,14 @@ function monthGrid(year, month /* 0-based */) {
     cells.push({ y: d.getFullYear(), m: d.getMonth(), d: d.getDate(), inMonth: d.getMonth() === month });
   }
   return cells;
+}
+// 요일 헤더(월~일 등)를 주 시작요일에 맞춰 회전해 채움
+const DOW_BY_GETDAY = ['일', '월', '화', '수', '목', '금', '토'];
+function setDowHeader(el, ws) {
+  if (!el) return;
+  if (ws == null) ws = (prefs && typeof prefs.weekStart === 'number') ? prefs.weekStart : 1;
+  const spans = el.querySelectorAll('span');
+  for (let i = 0; i < 7 && i < spans.length; i++) spans[i].textContent = DOW_BY_GETDAY[(ws + i) % 7];
 }
 // 반복 항목이 특정 날짜에 뜨는지 — 규칙만으로 판정(매일/평일/매주 월요일/매월 1일).
 function recurringDueOn(rule, dayYmd) {
@@ -308,9 +326,34 @@ function sumLedger(items, ym) {
   for (const it of items || []) {
     if (ym && monthKey(it.date) !== ym) continue;
     if (it.type === 'income') income += Number(it.amount) || 0;
-    else expense += Number(it.amount) || 0;
+    else if (it.type === 'expense') expense += Number(it.amount) || 0;
+    // 'debt'(빌림)·'repay'(상환)은 수입/지출 집계에서 제외 — 아래 debtTotal로 별도 추적
   }
   return { income, expense, balance: income - expense };
+}
+// 남은 빚 = 빌린 합(debt) − 상환 합(repay). 월 필터 없이 전체 누적.
+function debtTotal(items) {
+  let d = 0;
+  for (const it of items || []) {
+    if (it.type === 'debt') d += Number(it.amount) || 0;
+    else if (it.type === 'repay') d -= Number(it.amount) || 0;
+  }
+  return d;
+}
+// 한 달(ym="YYYY-MM") 투두 달성도 (순수 함수). date 없는 항목은 제외.
+// 반환: { rate(0~100), done, total, doneByDay{ymd:개수}, doneItems[] }
+function monthlyAchievement(todos, ym) {
+  let total = 0, done = 0;
+  const doneByDay = {};
+  const doneItems = [];
+  for (const t of todos || []) {
+    const d = t && t.date;
+    if (!d || monthKey(d) !== ym) continue;
+    total++;
+    if (t.done) { done++; doneByDay[d] = (doneByDay[d] || 0) + 1; doneItems.push(t); }
+  }
+  const rate = total ? Math.round((done / total) * 100) : 0;
+  return { rate, done, total, doneByDay, doneItems };
 }
 // 그달 내역을 구분(type: 기본 'expense')별·카테고리별로 합산 (내림차순). 빈 카테고리는 '기타'
 function sumByCategory(items, ym, type) {
@@ -333,6 +376,12 @@ function daysUntil(dueYmd, todayYmd) {
 function ddayLabel(n) {
   if (n === 0) return 'D-DAY';
   return n > 0 ? `D-${n}` : `D+${-n}`;
+}
+// 그날 달력에 곁들일 투두·작업 (순수) — 투두는 date(없으면 today), 작업은 due 기준
+function calSideItems(todos, works, dateStr, today) {
+  const td = (Array.isArray(todos) ? todos : []).filter((t) => t && (t.date || today) === dateStr);
+  const wk = (Array.isArray(works) ? works : []).filter((w) => w && w.due === dateStr);
+  return { todos: td, works: wk };
 }
 // 오늘부터 거꾸로 연속 완료 일수
 function computeStreak(logObj, todayYmd) {
@@ -523,10 +572,12 @@ function render() {
     const rel = wk === 0 ? '이번주' : wk === 1 ? '다음주' : wk === -1 ? '지난주' : wk > 0 ? `${wk}주 후` : `${-wk}주 전`;
     $('#week-label').textContent = `${rel} · ${weekRangeLabel(weekStart)}`;
     renderHead();
+    renderWeekAllDay();
     renderGutter();
     renderDays();
     renderNowLine();
   }
+  refreshEventDetail(); // 선택한 일정이 바뀌거나 사라졌으면 상세 패널 갱신/닫기
 }
 
 function renderCatFilters() {
@@ -629,7 +680,7 @@ function renderDays() {
       node.querySelector('.event-title').textContent = ((ev.repeat && ev.repeat !== 'none') ? '🔁 ' : '') + ev.title;
       node.querySelector('.event-time').textContent = `${fmt12(ev.start)} - ${fmt12(ev.end)}`;
       node.dataset.id = ev.id;
-      node.addEventListener('click', (e) => { e.stopPropagation(); openModal(ev.id); });
+      node.addEventListener('click', (e) => { e.stopPropagation(); showEventDetail(ev.id); });
       const rz = document.createElement('div'); rz.className = 'event-resize'; rz.title = '드래그로 길이 조절'; node.appendChild(rz);
       col.appendChild(node);
     }
@@ -660,6 +711,7 @@ function renderNowLine() {
 // ---- 월간 달력 (전체 보기) ----
 function renderMonth() {
   const grid = $('#cal-month-grid'); if (!grid) return;
+  setDowHeader($('#cal-month-dow'), prefs.weekStart);
   const y = miniMonth.getFullYear(), m = miniMonth.getMonth();
   grid.innerHTML = '';
   const today = ymd(new Date());
@@ -670,28 +722,53 @@ function renderMonth() {
     const num = document.createElement('div'); num.className = 'cal-cell-num'; num.textContent = c.d;
     cell.appendChild(num);
     const evs = visibleEventsForDate(cellYmd);
-    for (const ev of evs.slice(0, 4)) {
+    const { todos: ctd, works: cwk } = calSideItems(todos, works, cellYmd, today);
+    const CAP = 4;
+    let shown = 0;
+    for (const ev of evs) {
+      if (shown >= CAP) break;
       const [bg, fg] = categoryColor(ev.category);
       const chip = document.createElement('div'); chip.className = 'cal-chip';
       chip.style.background = bg; chip.style.color = fg;
       chip.textContent = ((ev.repeat && ev.repeat !== 'none') ? '🔁 ' : '') + ev.title;
       chip.title = `${fmt12(ev.start)} ${ev.title}`;
-      chip.addEventListener('click', (e) => { e.stopPropagation(); openModal(ev.id); });
-      cell.appendChild(chip);
+      chip.dataset.id = ev.id;
+      chip.addEventListener('click', (e) => { e.stopPropagation(); showEventDetail(ev.id); });
+      chip.addEventListener('contextmenu', (e) => { e.preventDefault(); e.stopPropagation(); showEventCtxMenu(ev.id, e.clientX, e.clientY); });
+      cell.appendChild(chip); shown++;
     }
-    if (evs.length > 4) { const more = document.createElement('div'); more.className = 'cal-more'; more.textContent = `+${evs.length - 4}개`; cell.appendChild(more); }
+    for (const t of ctd) {
+      if (shown >= CAP) break;
+      const chip = document.createElement('div'); chip.className = 'cal-chip cal-chip-todo' + (t.done ? ' done' : '');
+      chip.textContent = '✓ ' + (t.title || '');
+      chip.title = '할 일 · ' + (t.title || '');
+      chip.addEventListener('click', (e) => { e.stopPropagation(); selectedDay = cellYmd; activateNavByTarget('todos'); });
+      cell.appendChild(chip); shown++;
+    }
+    for (const w of cwk) {
+      if (shown >= CAP) break;
+      const dd = w.due ? ' ' + ddayLabel(daysUntil(w.due, today)) : '';
+      const chip = document.createElement('div'); chip.className = 'cal-chip cal-chip-work' + (w.done ? ' done' : '');
+      chip.textContent = (w.title || '') + dd;
+      chip.title = '작업 · ' + (w.title || '');
+      chip.addEventListener('click', (e) => { e.stopPropagation(); activateNavByTarget('deadlines'); });
+      cell.appendChild(chip); shown++;
+    }
+    const total = evs.length + ctd.length + cwk.length;
+    if (total > CAP) { const more = document.createElement('div'); more.className = 'cal-more'; more.textContent = `+${total - CAP}개`; cell.appendChild(more); }
     // 날짜칸 클릭 → 그 주로 이동 + 이번주로 전환
     cell.addEventListener('click', () => { selectedDay = cellYmd; weekStart = startOfWeek(new Date(c.y, c.m, c.d)); calMode = 'week'; prefs.calMode = 'week'; scheduleSave(); render(); });
     grid.appendChild(cell);
   }
 }
 
-// 주간표 상단 '종일 반복' 줄 — 요일별로 그날 뜨는 반복을 칩으로 (없으면 숨김)
-function renderWeekRecurring() {
+// 주간표 상단 '종일' 줄 — 요일별로 그날의 투두·작업(및 반복)을 칩으로 (없으면 숨김)
+function renderWeekAllDay() {
   const strip = $('#cal-allday'); if (!strip) return;
   strip.innerHTML = '';
-  const gut = document.createElement('div'); gut.className = 'allday-gutter'; gut.textContent = '반복';
+  const gut = document.createElement('div'); gut.className = 'allday-gutter'; gut.textContent = '종일';
   strip.appendChild(gut);
+  const today = ymd(new Date());
   let any = false;
   weekDates(weekStart).forEach((d) => {
     const dateStr = ymd(d);
@@ -700,7 +777,23 @@ function renderWeekRecurring() {
       if (!recurringDueOn(r.rule, dateStr)) continue;
       any = true;
       const chip = document.createElement('div'); chip.className = 'allday-chip';
-      chip.textContent = r.title; chip.title = `반복 · ${RULE_LABEL[r.rule] || r.rule}`;
+      chip.textContent = r.title; chip.title = '반복';
+      cell.appendChild(chip);
+    }
+    const { todos: td, works: wk } = calSideItems(todos, works, dateStr, today);
+    for (const t of td) {
+      any = true;
+      const chip = document.createElement('div'); chip.className = 'allday-chip allday-todo' + (t.done ? ' done' : '');
+      chip.textContent = '✓ ' + (t.title || ''); chip.title = '할 일 · ' + (t.title || '');
+      chip.addEventListener('click', () => { selectedDay = dateStr; activateNavByTarget('todos'); });
+      cell.appendChild(chip);
+    }
+    for (const w of wk) {
+      any = true;
+      const dd = w.due ? ' ' + ddayLabel(daysUntil(w.due, today)) : '';
+      const chip = document.createElement('div'); chip.className = 'allday-chip allday-work' + (w.done ? ' done' : '');
+      chip.textContent = (w.title || '') + dd; chip.title = '작업 · ' + (w.title || '');
+      chip.addEventListener('click', () => { activateNavByTarget('deadlines'); });
       cell.appendChild(chip);
     }
     strip.appendChild(cell);
@@ -730,6 +823,48 @@ function openModal(id, prefill) {
   setTimeout(() => $('#f-title').focus(), 30);
 }
 function closeModal() { $('#modal').hidden = true; editingId = null; }
+
+// ---- 일정 클릭 → 옆 상세 패널 (모달 대신 가볍게) ----
+let selectedEventId = null;
+const REPEAT_LABEL = { none: '안 함', daily: '매일', weekday: '평일', weekly: '매주', monthly: '매월' };
+const REMIND_LABEL = { '0': '정각', '5': '5분 전', '10': '10분 전', '30': '30분 전', '60': '1시간 전', '1440': '1일 전' };
+function eventDateLabel(s) {
+  const p = String(s || '').split('-').map(Number);
+  if (p.length !== 3 || !p[0]) return s || '';
+  const d = new Date(p[0], p[1] - 1, p[2]);
+  const wd = ['일', '월', '화', '수', '목', '금', '토'][d.getDay()];
+  return `${p[0]}년 ${p[1]}월 ${p[2]}일 (${wd})`;
+}
+function showEventDetail(id) {
+  const ev = events.find((e) => e.id === id);
+  const panel = $('#schedule-detail'); if (!panel) return;
+  if (!ev) { closeEventDetail(); return; }
+  selectedEventId = id;
+  const [bg, fg] = categoryColor(ev.category);
+  const row = (label, valueHtml) => `<div class="sd-row"><span class="sd-lab">${label}</span><span class="sd-val">${valueHtml}</span></div>`;
+  const esc = (t) => String(t == null ? '' : t).replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+  $('#sd-title').textContent = ev.title || '(제목 없음)';
+  const parts = [];
+  parts.push(row('날짜', esc(eventDateLabel(ev.date))));
+  parts.push(row('시간', `${esc(fmt12(ev.start))} – ${esc(fmt12(ev.end))}`));
+  if (ev.category) parts.push(row('분류', `<span class="sd-cat" style="background:${bg};color:${fg}">${esc(ev.category)}</span>`));
+  if (ev.repeat && ev.repeat !== 'none') parts.push(row('반복', esc(REPEAT_LABEL[ev.repeat] || ev.repeat)));
+  if (ev.remindMin != null && ev.remindMin !== '') parts.push(row('알림', esc(REMIND_LABEL[String(ev.remindMin)] || (ev.remindMin + '분 전'))));
+  if (ev.confirmed) parts.push(row('상태', '<span class="sd-confirmed">확정</span>'));
+  if (ev.notes) parts.push(`<div class="sd-memo">${esc(ev.notes)}</div>`);
+  $('#sd-body').innerHTML = parts.join('');
+  panel.hidden = false;
+}
+function closeEventDetail() {
+  selectedEventId = null;
+  const panel = $('#schedule-detail'); if (panel) panel.hidden = true;
+}
+// 재렌더 후 선택된 일정이 사라졌으면 패널 닫기 (삭제/옮기기/날짜변경 대응)
+function refreshEventDetail() {
+  if (selectedEventId == null) return;
+  if (events.some((e) => e.id === selectedEventId)) showEventDetail(selectedEventId);
+  else closeEventDetail();
+}
 
 // ---- 창 셸 (커스텀 타이틀바 / 투명도 / 블러 / 배율) ----
 let materialOk = false; // 이 OS에서 미카/아크릴 지원 여부 (window:getState로 확인)
@@ -776,6 +911,84 @@ function applyFontScale() {
   const v = clampInt(prefs.fontScale, 85, 130, 100);
   document.documentElement.style.setProperty('--fs', String(v / 100));
 }
+// ---- 사용자 지정 글꼴 ----
+let userFontList = []; // [{name, file, dataUrl}] — userData/fonts 목록
+let loadedFontNames = new Set(); // 이미 document.fonts에 등록한 글꼴 이름
+// 파일 확장자 → @font-face format() 값 (순수)
+function fontFormat(file) {
+  const e = String(file || '').toLowerCase().split('.').pop();
+  return e === 'otf' ? 'opentype' : e === 'woff' ? 'woff' : e === 'woff2' ? 'woff2' : 'truetype';
+}
+// 번들 손글씨 글꼴 이름 — 드문 한글이 빈 글리프라 입력칸엔 쓰지 않는다.
+const MARKER_FONT = 'Hakgyoansim Boardmarker';
+// 선택한 글꼴을 --app-font로 적용 ('' = 기본 또렷한 한글 글꼴로 폴백)
+function applyFont() {
+  const f = prefs.activeFont;
+  const root = document.documentElement.style;
+  if (f) {
+    const q = `'${String(f).replace(/'/g, '')}'`;
+    root.setProperty('--app-font', q);
+    if (f === MARKER_FONT) {
+      // 손글씨는 표시에만 쓰고, 입력칸은 또렷한 글꼴 유지(조합 중/드문 글자 안 보임 방지)
+      root.removeProperty('--input-font');
+    } else {
+      // 그 외 사용자 글꼴은 (한글 지원 글꼴이므로) 입력칸에도 적용
+      root.setProperty('--input-font', q);
+    }
+  } else {
+    root.removeProperty('--app-font');
+    // 기본으로 복귀 → 표시·입력 모두 CSS 기본 한글 완전지원 글꼴 사용
+    root.removeProperty('--input-font');
+  }
+}
+// 사용자 글꼴을 CSS Font Loading API로 로드 (data: URL + format 힌트). 실패 시 토스트로 알림.
+async function loadUserFonts() {
+  if (window.api.font && window.api.font.list) {
+    try { const r = await window.api.font.list(); userFontList = (r && r.ok && Array.isArray(r.fonts)) ? r.fonts : []; }
+    catch (_) { userFontList = []; }
+  }
+  if (typeof FontFace === 'undefined' || !document.fonts) return;
+  let addedAny = false;
+  for (const f of userFontList) {
+    if (!f || !f.dataUrl || loadedFontNames.has(f.name)) continue;
+    try {
+      const face = await new FontFace(String(f.name), `url(${f.dataUrl}) format('${fontFormat(f.file)}')`).load();
+      document.fonts.add(face);
+      loadedFontNames.add(f.name);
+      addedAny = true;
+    } catch (_) { toast('이 글꼴은 불러올 수 없어요: ' + (f.name || '')); }
+  }
+  if (addedAny) applyFont(); // 새 글꼴 로드됨 → 활성 글꼴이면 재적용(리플로우)
+}
+// 설정 모달의 글꼴 목록 렌더 (기본 + 사용자 추가분, 추가분엔 삭제 ×)
+function renderFontSettings() {
+  const list = $('#font-list'); if (!list) return;
+  list.innerHTML = '';
+  const mk = (name, file) => {
+    const row = document.createElement('div');
+    row.className = 'font-row' + (((prefs.activeFont || '') === (name || '')) ? ' active' : '');
+    const pick = document.createElement('button'); pick.type = 'button'; pick.className = 'font-pick';
+    pick.textContent = name ? (name === MARKER_FONT ? '손글씨 (보드마커)' : name) : '기본 글꼴';
+    if (name) pick.style.fontFamily = `'${String(name).replace(/'/g, '')}'`;
+    pick.addEventListener('click', () => { prefs.activeFont = name || ''; applyFont(); scheduleSave(); renderFontSettings(); });
+    row.appendChild(pick);
+    if (file) {
+      const del = document.createElement('button'); del.type = 'button'; del.className = 'font-del'; del.textContent = '×'; del.title = '글꼴 삭제';
+      del.addEventListener('click', async () => {
+        if (window.api.font && window.api.font.delete) await window.api.font.delete(file);
+        loadedFontNames.delete(name); // 재추가 시 다시 로드되도록 캐시 정리
+        try { const rm = []; document.fonts.forEach((ff) => { if (ff.family === name) rm.push(ff); }); rm.forEach((ff) => document.fonts.delete(ff)); } catch (_) {}
+        if ((prefs.activeFont || '') === (name || '')) { prefs.activeFont = ''; applyFont(); }
+        await loadUserFonts(); scheduleSave(); renderFontSettings();
+      });
+      row.appendChild(del);
+    }
+    list.appendChild(row);
+  };
+  mk('', ''); // 기본(또렷한 한글 글꼴)
+  mk(MARKER_FONT, ''); // 번들 손글씨(보드마커) — 삭제 불가(file 없음)
+  for (const f of userFontList) mk(f.name, f.file);
+}
 // 저장된 셸 설정을 네이티브 창에 재적용 (시작 시 main이 적용한 값과 동기화 + 미지원 OS 자가치유)
 async function applyShell() {
   if (!(window.api && window.api.win)) return;
@@ -820,6 +1033,10 @@ function syncShellControls() {
   const dn = $('#pref-deadline-notify'); if (dn) dn.checked = prefs.notifyDeadlines !== false;
   const dt = $('#pref-deadline-time'); if (dt) dt.value = prefs.deadlineNotifyTime || '09:00';
   const hst = $('#pref-hide-sticker-tools'); if (hst) hst.checked = !!prefs.hideStickerTools;
+  const al = $('#pref-auto-launch'); if (al) al.checked = !!prefs.autoLaunch;
+  const ac = $('#pref-todo-autocarry'); if (ac) ac.checked = (prefs.autoCarry !== false);
+  const wsSeg = $('#pref-weekstart');
+  if (wsSeg) wsSeg.querySelectorAll('.seg-btn').forEach((b) => b.classList.toggle('on', Number(b.dataset.ws) === (prefs.weekStart === 0 ? 0 : 1)));
 }
 
 // ---- 드래그로 순서 바꾸기 (꾹 눌러 롱프레스) ----
@@ -846,12 +1063,21 @@ function closeCtxMenu() {
   document.removeEventListener('scroll', closeCtxMenu, true);
   document.removeEventListener('keydown', _ctxKey, true);
 }
-function showCtxMenu(x, y, onDelete) {
+// actions: 함수(레거시, '삭제' 한 개) 또는 [{label, onClick, danger}] 배열
+function showCtxMenu(x, y, actions) {
   closeCtxMenu();
+  const list = typeof actions === 'function'
+    ? [{ label: '삭제', onClick: actions, danger: true }]
+    : (Array.isArray(actions) ? actions : []);
+  if (!list.length) return;
   const menu = document.createElement('div'); menu.className = 'ctx-menu';
-  const btn = document.createElement('button'); btn.type = 'button'; btn.textContent = '삭제';
-  btn.addEventListener('click', () => { closeCtxMenu(); onDelete(); });
-  menu.appendChild(btn);
+  for (const a of list) {
+    if (!a) continue;
+    const btn = document.createElement('button'); btn.type = 'button'; btn.textContent = a.label;
+    if (a.danger) btn.classList.add('danger');
+    btn.addEventListener('click', () => { closeCtxMenu(); if (a.onClick) a.onClick(); });
+    menu.appendChild(btn);
+  }
   document.body.appendChild(menu);
   const w = menu.offsetWidth || 90, h = menu.offsetHeight || 40;
   menu.style.left = Math.max(6, Math.min(x, window.innerWidth - w - 6)) + 'px';
@@ -874,16 +1100,72 @@ function enableContextDelete(container, itemSel, onDelete) {
     showCtxMenu(e.clientX, e.clientY, () => onDelete(id));
   });
 }
-function enableReorder(container, itemSel, commit) {
+// 일정(이벤트) 우클릭 메뉴: 편집 / 옮기기 / 삭제
+function showEventCtxMenu(id, x, y) {
+  const ev = events.find((e) => e.id === id); if (!ev) return;
+  showCtxMenu(x, y, [
+    { label: '편집', onClick: () => openModal(id) },
+    { label: '옮기기', onClick: () => showMoveEventPopup(id, x, y) },
+    { label: '삭제', danger: true, onClick: () => deleteEvent(id) },
+  ]);
+}
+// 컨테이너에 일정 우클릭 메뉴를 1회 위임 바인딩 (itemSel의 dataset.id 사용)
+function enableEventContextMenu(container, itemSel) {
+  if (!container || container.dataset.evCtxBound) return;
+  container.dataset.evCtxBound = '1';
+  container.addEventListener('contextmenu', (e) => {
+    const item = e.target.closest(itemSel);
+    if (!item || !container.contains(item)) return;
+    const id = item.dataset.id; if (!id) return;
+    e.preventDefault();
+    showEventCtxMenu(id, e.clientX, e.clientY);
+  });
+}
+// '옮기기' — 커서 위치에 미니 날짜 선택 팝업. 확인 시 그 날짜로 이동(시간 유지).
+function showMoveEventPopup(id, x, y) {
+  const ev = events.find((e) => e.id === id); if (!ev) return;
+  closeCtxMenu();
+  const menu = document.createElement('div'); menu.className = 'ctx-menu ctx-move';
+  const lab = document.createElement('div'); lab.className = 'ctx-move-lab'; lab.textContent = '옮길 날짜';
+  const input = document.createElement('input'); input.type = 'date'; input.value = ev.date || ymd(new Date());
+  const ok = document.createElement('button'); ok.type = 'button'; ok.textContent = '이동';
+  const apply = () => {
+    const nd = input.value; closeCtxMenu();
+    if (nd && nd !== ev.date) { ev.date = nd; scheduleSave(); render(); toast('일정을 옮겼어요.'); }
+  };
+  ok.addEventListener('click', apply);
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); apply(); } });
+  menu.append(lab, input, ok);
+  document.body.appendChild(menu);
+  const w = menu.offsetWidth || 160, h = menu.offsetHeight || 80;
+  menu.style.left = Math.max(6, Math.min(x, window.innerWidth - w - 6)) + 'px';
+  menu.style.top = Math.max(6, Math.min(y, window.innerHeight - h - 6)) + 'px';
+  _ctxMenuEl = menu;
+  setTimeout(() => {
+    document.addEventListener('pointerdown', _ctxOutside, true);
+    document.addEventListener('scroll', closeCtxMenu, true);
+    document.addEventListener('keydown', _ctxKey, true);
+    input.focus();
+  }, 0);
+}
+function enableReorder(container, itemSel, commit, handleSel) {
   if (!container || container.dataset.reorderBound) return;
   container.dataset.reorderBound = '1';
   let timer = null, dragging = null, startX = 0, startY = 0, didDrag = false, lastDragEnd = 0;
   const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
   const onDown = (e) => {
     if (e.button !== undefined && e.button !== 0) return;
-    if (e.target.closest('button, select, input, textarea, a, .note-editor')) return;
     const item = e.target.closest(itemSel);
     if (!item || !container.contains(item)) return;
+    // 손잡이(handleSel)에서 시작하면 롱프레스 없이 즉시 드래그 시작
+    if (handleSel && e.target.closest(handleSel)) {
+      startX = e.clientX; startY = e.clientY; didDrag = false;
+      clearTimer();
+      e.preventDefault();
+      startDrag(item, e.pointerId);
+      return;
+    }
+    if (e.target.closest('button, select, input, textarea, a, .note-editor')) return;
     startX = e.clientX; startY = e.clientY; didDrag = false;
     clearTimer();
     timer = setTimeout(() => { startDrag(item, e.pointerId); }, 350);
@@ -1086,6 +1368,7 @@ function viewAccent(view) {
 }
 function setView(view) {
   currentView = view;
+  if (view !== 'calendar') closeEventDetail(); // 달력 벗어나면 상세 패널 닫기
   document.querySelectorAll('[data-view]').forEach((el) => { el.hidden = el.dataset.view !== view; });
   const hdr = document.querySelector('.schedule-header');
   if (hdr) hdr.hidden = view !== 'calendar';
@@ -1248,25 +1531,128 @@ function renderViewColorPickers() {
     wrap.appendChild(lab);
   }
 }
+// 내장(기본) 프리셋 적용 — 강조·사이드바만, 페이지/패널/글자 사용자값은 보존
+function applyBuiltinPreset(p) {
+  colors = { ...colors, accent: p.accent, sidebar: p.sidebar };
+  delete colors.sidebar2; // 프리셋의 새 시작색과 안 맞는 옛 끝색 제거 → 파생 그라데이션으로
+  applyColors(colors); saveColors();
+  const ca = $('#c-accent'); if (ca) ca.value = p.accent;
+  const cs = $('#c-sidebar'); if (cs) cs.value = p.sidebar;
+}
 function renderPresets() {
+  // 기본(내장) 프리셋
   const wrap = $('#color-presets');
-  if (!wrap) return;
-  wrap.innerHTML = '';
-  for (const p of COLOR_PRESETS) {
-    const b = document.createElement('button');
-    b.className = 'swatch';
-    b.style.background = p.accent;
-    b.title = p.name;
-    b.addEventListener('click', () => {
-      // 강조·사이드바만 프리셋 적용, 페이지/패널/글자 사용자값은 보존
-      colors = { ...colors, accent: p.accent, sidebar: p.sidebar };
-      delete colors.sidebar2; // 프리셋의 새 시작색과 안 맞는 옛 끝색 제거 → 파생 그라데이션으로
-      applyColors(colors); saveColors();
-      $('#c-accent').value = p.accent;
-      $('#c-sidebar').value = p.sidebar;
-    });
-    wrap.appendChild(b);
+  if (wrap) {
+    wrap.innerHTML = '';
+    for (const p of COLOR_PRESETS) {
+      const b = document.createElement('button');
+      b.className = 'swatch';
+      b.style.background = p.accent;
+      b.title = p.name;
+      b.addEventListener('click', () => applyBuiltinPreset(p));
+      wrap.appendChild(b);
+    }
   }
+  // 저장한 프리셋 (색+스티커+바탕화면 테마 세트) — 클릭=적용, ×=삭제
+  const cwrap = $('#custom-presets');
+  if (cwrap) {
+    cwrap.innerHTML = '';
+    const custom = Array.isArray(prefs.customPresets) ? prefs.customPresets : [];
+    if (!custom.length) {
+      const hint = document.createElement('span'); hint.className = 'lstat-empty'; hint.textContent = '저장한 프리셋이 없어요.';
+      cwrap.appendChild(hint);
+    }
+    for (let i = 0; i < custom.length; i++) {
+      const p = custom[i];
+      const item = document.createElement('span'); item.className = 'preset-item';
+      const b = document.createElement('button');
+      b.className = 'swatch'; b.title = p.name || ('내 프리셋 ' + (i + 1));
+      const ac = (p.colors && p.colors.accent) || '#888';
+      const sb = (p.colors && p.colors.sidebar) || ac;
+      b.style.background = `linear-gradient(135deg, ${ac} 0 55%, ${sb} 55% 100%)`; // 강조+사이드바 반반 미리보기
+      if (Array.isArray(p.stickers) || typeof p.banner === 'string') b.title += ' · 테마 세트';
+      b.addEventListener('click', () => applyCustomPreset(p)); // 색+스티커+바탕화면 전부 교체
+      const del = document.createElement('button');
+      del.className = 'preset-del'; del.textContent = '×'; del.title = '프리셋 삭제';
+      del.addEventListener('click', (e) => {
+        e.stopPropagation();
+        prefs.customPresets.splice(i, 1);
+        if (presetCycleIdx >= prefs.customPresets.length) presetCycleIdx = -1; // 순환 인덱스 보정
+        scheduleSave(); renderPresets();
+      });
+      item.append(b, del);
+      cwrap.appendChild(item);
+    }
+  }
+  // 상단바: 저장 프리셋 스와치 스트립 — 클릭하면 바로 전환(모달 안 열림). 0개면 숨김.
+  const twrap = $('#top-presets');
+  if (twrap) {
+    twrap.innerHTML = '';
+    const custom = Array.isArray(prefs.customPresets) ? prefs.customPresets : [];
+    twrap.hidden = !custom.length;
+    for (let i = 0; i < custom.length; i++) {
+      const p = custom[i];
+      const b = document.createElement('button');
+      b.className = 'swatch top-swatch'; b.type = 'button';
+      b.title = (p.name || ('내 프리셋 ' + (i + 1))) + ' — 클릭해 전환';
+      const ac = (p.colors && p.colors.accent) || '#888';
+      const sb = (p.colors && p.colors.sidebar) || ac;
+      b.style.background = `linear-gradient(135deg, ${ac} 0 55%, ${sb} 55% 100%)`;
+      b.addEventListener('click', () => applyCustomPreset(p, { silent: true }));
+      twrap.appendChild(b);
+    }
+  }
+}
+// (호환용) 저장 프리셋을 차례로 적용 — 모달은 열지 않음
+let presetCycleIdx = -1;
+function cyclePreset() {
+  const custom = Array.isArray(prefs.customPresets) ? prefs.customPresets : [];
+  if (!custom.length) { toast('저장된 프리셋이 없어요. 설정 → 꾸미기에서 저장하세요.'); return; }
+  presetCycleIdx = wrapIndex(custom.length, presetCycleIdx, 1);
+  const p = custom[presetCycleIdx];
+  applyCustomPreset(p, { silent: true });
+  toast((p && p.name) ? p.name : ('프리셋 ' + (presetCycleIdx + 1)));
+}
+// 깊은 복사(JSON) — 스티커/배너설정 스냅샷용. 실패 시 빈 값 폴백.
+function deepClone(v, fallback) {
+  try { return JSON.parse(JSON.stringify(v)); } catch (_) { return fallback; }
+}
+// 현재 "테마 세트"(색 + 스티커 + 바탕화면)를 사용자 프리셋으로 저장 (최대 9)
+function saveCurrentPreset() {
+  if (!Array.isArray(prefs.customPresets)) prefs.customPresets = [];
+  if (prefs.customPresets.length >= 9) { toast('프리셋은 최대 9개까지 저장돼요.'); return; }
+  const snap = { ...colors };
+  if (!snap.accent) snap.accent = cssVar('--accent') || '#1a73e8';
+  if (!snap.sidebar) snap.sidebar = cssVar('--sidebar-bg') || '#2f66dc';
+  prefs.customPresets.push({
+    name: '내 프리셋 ' + (prefs.customPresets.length + 1),
+    colors: snap,
+    stickers: deepClone(stickers, []),            // 스티커(움짤 gif 포함) 통째 스냅샷
+    banner: typeof banner === 'string' ? banner : '', // 바탕화면(홈 배너)
+    bannerCfg: deepClone(bannerCfg, { height: 180, zoom: 100, posX: 50, posY: 50 }),
+  });
+  scheduleSave(); renderPresets();
+  toast('현재 테마(색·스티커·바탕화면)를 프리셋으로 저장했어요.');
+}
+// 사용자 프리셋 적용: 색은 항상, 스티커·바탕화면은 그 프리셋에 담겨 있으면 전부 교체.
+// opts.silent === true 면 설정 모달을 열지 않음(상단바 순환 전환용).
+function applyCustomPreset(p, opts) {
+  if (!p) return;
+  colors = { ...(p.colors || {}) };
+  applyColors(colors); saveColors();
+  // 테마 세트(스티커·바탕화면)가 담긴 프리셋이면 현재 것을 통째로 교체
+  if (Array.isArray(p.stickers)) {
+    stickers = deepClone(p.stickers, []);
+    selectedStickerId = null;
+    renderStickers();
+  }
+  if (typeof p.banner === 'string' || p.bannerCfg) {
+    banner = typeof p.banner === 'string' ? p.banner : '';
+    bannerCfg = deepClone(p.bannerCfg, { height: 180, zoom: 100, posX: 50, posY: 50 });
+    renderBanner();
+  }
+  scheduleSave();
+  if (!(opts && opts.silent)) openSettingsModal(); // 설정 입력값 갱신 (순환 전환 땐 생략)
 }
 function openSettingsModal() {
   $('#c-title').value = loadTitle();
@@ -1286,6 +1672,7 @@ function openSettingsModal() {
   setColorInput('#c-sidebar2', 'sidebar2', '--sidebar-bg-2', '#2a5ccd');
   const cg = $('#c-gradient'); if (cg) cg.checked = colors.gradient !== false;
   syncShellControls();
+  renderFontSettings();
   $('#settings-modal').hidden = false;
 }
 function closeSettingsModal() { $('#settings-modal').hidden = true; }
@@ -1295,6 +1682,13 @@ async function manualUpdateCheck() {
   const st = $('#update-status');
   if (!(window.api.update && window.api.update.check)) { if (st) st.textContent = '업데이트를 사용할 수 없어요.'; return; }
   if (st) st.textContent = '확인 중…';
+  // 설치본: electron-updater 네이티브 확인(안내창)으로 처리. 폴더 실행이면 packaged:false → 아래 기존 방식.
+  if (window.api.update.manual) {
+    try {
+      const m = await window.api.update.manual();
+      if (m && m.packaged) { if (st) st.textContent = '업데이트 확인 중… 새 버전이 있으면 안내창이 떠요. (없으면 "이미 최신")'; return; }
+    } catch (_) {}
+  }
   try {
     const r = await window.api.update.check();
     if (!r || !r.ok) { if (st) st.textContent = '확인 실패 (인터넷 연결을 확인하세요)'; return; }
@@ -1340,6 +1734,7 @@ function loadTitle() { try { return localStorage.getItem('appTitle') || '하다'
 // ---- 미니 달력 ----
 function renderMiniCal() {
   const grid = $('#mini-grid'); if (!grid) return;
+  setDowHeader($('#mini-dow'), prefs.weekStart);
   const y = miniMonth.getFullYear(), m = miniMonth.getMonth();
   $('#mini-label').textContent = `${y}년 ${m + 1}월`;
   grid.innerHTML = '';
@@ -1366,12 +1761,28 @@ function migrateTodoDates() {
 // 미완료이면서 오늘 이전인 할일을 오늘로 이동. 이동한 개수 반환
 function rolloverTodos() {
   const today = ymd(new Date());
-  let moved = 0;
-  for (const t of todos) {
-    if (!t.date) t.date = today;
-    if (!t.done && t.date < today) { t.date = today; moved++; }
+  // 자동 미룸 꺼짐: 날짜 없는 것만 보정하고 복사하지 않음(과거 미완료 할일은 그 날짜에 그대로)
+  if (!prefs.autoCarry) { for (const t of todos) if (!t.date) t.date = today; return 0; }
+  let carried = 0;
+  // 순회 중 push로 인한 재복사 방지 — 현재 목록만 스냅샷으로 검사
+  const snapshot = todos.slice();
+  for (const t of snapshot) {
+    if (!t.date) { t.date = today; continue; }
+    // 미완료 + 지난 날짜 + 아직 복사 안 함 → 오늘로 '복사'(원본은 그 날짜에 미달성으로 남김)
+    if (!t.done && t.date < today && !t.carried) {
+      t.carried = true; // 중복 복제 방지 플래그 (원본에 1회만)
+      todos.push({
+        id: crypto.randomUUID(),
+        title: t.title,
+        done: false,
+        date: today,
+        createdAt: new Date().toISOString(),
+        carriedFrom: t.id, // 어떤 원본에서 넘어왔는지(추적용)
+      });
+      carried++;
+    }
   }
-  return moved;
+  return carried;
 }
 // 자정을 넘겼으면 롤오버 + (오늘을 보고 있었으면) 선택일 전진 후 재렌더
 function maybeRollDay() {
@@ -1395,14 +1806,20 @@ function todoDayLabel(dayStr) {
   const rel = diff === 0 ? '오늘' : diff === 1 ? '내일' : diff === -1 ? '어제' : '';
   return rel ? `${rel} · ${base}` : base;
 }
+// 선택한 날의 투두 개수(미완료/전체)를 상단 카운트에 반영 (목록 재빌드 없이 갱신용)
+function updateTodoCount() {
+  const today = ymd(new Date());
+  const dayTodos = todos.filter((t) => (t.date || today) === selectedDay);
+  const active = dayTodos.filter((t) => !t.done).length;
+  const cnt = $('#todo-count'); if (cnt) cnt.textContent = dayTodos.length ? `${active}/${dayTodos.length}` : '';
+}
 function renderTodos() {
   const list = $('#todo-list'); if (!list) return;
   list.innerHTML = '';
   const today = ymd(new Date());
   const dayTodos = todos.filter((t) => (t.date || today) === selectedDay);
   dayTodos.sort((a, b) => (a.done === b.done) ? 0 : (a.done ? 1 : -1)); // 완료 항목은 목록 아래로(안정정렬)
-  const active = dayTodos.filter((t) => !t.done).length;
-  const cnt = $('#todo-count'); if (cnt) cnt.textContent = dayTodos.length ? `${active}/${dayTodos.length}` : '';
+  updateTodoCount();
   const lbl = $('#todo-day-label'); if (lbl) lbl.textContent = todoDayLabel(selectedDay);
   const tbtn = $('#todo-today'); if (tbtn) tbtn.hidden = (selectedDay === today);
   for (const t of dayTodos) {
@@ -1410,13 +1827,102 @@ function renderTodos() {
     li.className = 'mini-item' + (t.done ? ' done' : '');
     li.dataset.id = t.id; // 꾹 눌러 순서 변경용
     const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = t.done;
-    cb.addEventListener('change', () => { t.done = cb.checked; scheduleSave(); renderTodos(); });
+    // 체크 토글은 전체 목록 재빌드 대신 해당 항목·카운트·달성도만 갱신 → 즉각 반응(순서는 유지)
+    cb.addEventListener('change', () => {
+      t.done = cb.checked;
+      li.classList.toggle('done', cb.checked);
+      scheduleSave(); updateTodoCount(); renderAchievement();
+    });
     const sp = document.createElement('span'); sp.className = 'mini-item-text'; sp.textContent = t.title;
+    sp.addEventListener('click', () => openTodoModal(t.id)); // 클릭 → 수정/날짜이동 모달
     const del = document.createElement('button'); del.className = 'mini-del'; del.textContent = '×';
     del.addEventListener('click', () => { todos = todos.filter((x) => x.id !== t.id); scheduleSave(); renderTodos(); });
     li.append(cb, sp, del); list.appendChild(li);
   }
+  renderAchievement(); // 선택한 달 기준 달성도 섹션
   renderSidebarStats();
+}
+// 투두 "한달기록" 카드: 게이지바(완료율) + 완료목록. 선택한 날짜의 달 기준. 헤더 클릭으로 접기/펼치기.
+function renderAchievement() {
+  const host = $('#todo-achieve'); if (!host) return;
+  const ym = monthKey(selectedDay);
+  const a = monthlyAchievement(todos, ym);
+  host.innerHTML = '';
+  if (a.total === 0) { host.hidden = true; return; } // 이번 달 투두가 없으면 숨김
+  host.hidden = false;
+  host.className = 'todo-achieve ach-card';
+  const [yy, mm] = ym.split('-').map(Number);
+  const collapsed = !!prefs.achieveCollapsed;
+
+  // 헤더: "한달기록 · YYYY년 M월" + 접기 캐럿 (클릭 토글)
+  const head = document.createElement('button'); head.type = 'button';
+  head.className = 'ach-card-head' + (collapsed ? ' collapsed' : '');
+  const htitle = document.createElement('span'); htitle.className = 'ach-card-title'; htitle.textContent = '한달기록';
+  const hsub = document.createElement('span'); hsub.className = 'ach-sub'; hsub.textContent = `${yy}년 ${mm}월`;
+  const caret = document.createElement('span'); caret.className = 'ach-caret'; caret.textContent = '▾';
+  head.append(htitle, hsub, caret);
+
+  // 본문: 게이지 + 완료목록
+  const body = document.createElement('div'); body.className = 'ach-card-body';
+  body.hidden = collapsed;
+
+  const bar = document.createElement('div'); bar.className = 'ach-gauge';
+  const fill = document.createElement('div'); fill.className = 'ach-gauge-fill'; fill.style.width = a.rate + '%';
+  bar.appendChild(fill);
+  const pct = document.createElement('div'); pct.className = 'ach-gauge-pct'; pct.textContent = `${a.rate}% · 완료 ${a.done} / ${a.total}`;
+
+  const dhead = document.createElement('div'); dhead.className = 'ach-done-head'; dhead.textContent = `완료한 할 일 · ${a.done}개`;
+  const dgrid = document.createElement('div'); dgrid.className = 'ach-done-grid';
+  const items = a.doneItems.slice().sort((x, y) => String(y.date).localeCompare(String(x.date)));
+  for (const t of items) {
+    const row = document.createElement('div'); row.className = 'ach-done-item';
+    const dd = document.createElement('span'); dd.className = 'ach-done-date';
+    const dp = String(t.date).split('-');
+    dd.textContent = dp.length === 3 ? `${Number(dp[1])}/${Number(dp[2])}` : '';
+    const tx = document.createElement('span'); tx.className = 'ach-done-text'; tx.textContent = t.title || '';
+    row.append(dd, tx); dgrid.appendChild(row);
+  }
+  body.append(bar, pct, dhead, dgrid);
+
+  head.addEventListener('click', () => {
+    prefs.achieveCollapsed = !prefs.achieveCollapsed;
+    scheduleSave();
+    const c = !!prefs.achieveCollapsed;
+    head.classList.toggle('collapsed', c);
+    body.hidden = c;
+  });
+
+  host.append(head, body);
+}
+// ---- 투두 수정 모달 (제목 편집 + 날짜 이동) ----
+let editingTodoId = null;
+function openTodoModal(id) {
+  const t = todos.find((x) => x.id === id);
+  if (!t) return;
+  editingTodoId = id;
+  const ti = $('#todo-m-title'); if (ti) ti.value = t.title || '';
+  const dt = $('#todo-m-date'); if (dt) dt.value = t.date || ymd(new Date());
+  const ov = $('#todo-modal'); if (ov) ov.hidden = false;
+  if (ti) setTimeout(() => { try { ti.focus(); ti.select(); } catch (_) {} }, 0);
+}
+function closeTodoModal() { const ov = $('#todo-modal'); if (ov) ov.hidden = true; editingTodoId = null; }
+function saveTodoModal() {
+  const t = todos.find((x) => x.id === editingTodoId);
+  if (!t) { closeTodoModal(); return; }
+  const ti = $('#todo-m-title'); const dt = $('#todo-m-date');
+  const title = ti ? ti.value.trim() : '';
+  if (title) t.title = title; // 빈 제목은 무시(기존 유지)
+  if (dt && /^\d{4}-\d{2}-\d{2}$/.test(dt.value)) t.date = dt.value; // 다른 날짜로 이동
+  scheduleSave();
+  closeTodoModal();
+  renderTodos();
+  render(); // 달력 칩(투두 date) 반영
+}
+function delTodoFromModal() {
+  if (editingTodoId) { todos = todos.filter((x) => x.id !== editingTodoId); scheduleSave(); }
+  closeTodoModal();
+  renderTodos();
+  render();
 }
 
 // ---- 반복 목록 ----
@@ -1596,70 +2102,71 @@ function ledgerDayLabel(dayStr) {
   return `${m}월 ${d}일 · ${dow}`;
 }
 // 가계부 카테고리별 수입/지출 통계 (도넛 + 막대). 라이브러리 없이 순수 CSS
+// 이 달 분석: 수입 vs 지출 비율을 '단일 도넛'으로. 가운데=잔액, 범례=수입/지출 그룹+카테고리.
 function renderLedgerStats(ym) {
   const box = $('#ledger-stats'); if (!box) return;
-  const label = ledgerStatsType === 'income' ? '수입' : '지출';
-  const cats = sumByCategory(ledger, ym, ledgerStatsType);
-  const total = cats.reduce((s, c) => s + c.total, 0);
-  const otherHas = sumByCategory(ledger, ym, ledgerStatsType === 'income' ? 'expense' : 'income').length > 0;
-  // 두 구분 모두 비었을 때만 상자 숨김 — 한쪽만 비면 토글은 남기고 빈 안내(토글이 사라져 갇히는 문제 방지)
-  if ((!cats.length || total <= 0) && !otherHas) { box.innerHTML = ''; box.hidden = true; return; }
+  const s = sumLedger(ledger, ym); // {income, expense, balance}
+  if (s.income <= 0 && s.expense <= 0) { box.innerHTML = ''; box.hidden = true; return; }
   box.hidden = false;
-  const head =
-    `<div class="lstat-head"><span>이 달 ${label} 분석</span>`
-    + `<div class="seg-toggle seg-mini" id="lstat-type">`
-    + `<button type="button" class="seg-btn income${ledgerStatsType === 'income' ? ' on' : ''}" data-t="income">수입</button>`
-    + `<button type="button" class="seg-btn expense${ledgerStatsType === 'expense' ? ' on' : ''}" data-t="expense">지출</button>`
-    + `</div></div>`;
-  let body;
-  if (!cats.length || total <= 0) {
-    body = `<div class="lstat-empty">이 달 ${label} 내역이 없어요.</div>`;
-  } else {
-    const max = cats[0].total;
-    let acc = 0;
-    const segs = cats.map((c) => {
-      const start = (acc / total) * 360; acc += c.total; const end = (acc / total) * 360;
-      return `${categoryColor(c.category)[1]} ${start}deg ${end}deg`;
-    }).join(', ');
-    const rows = cats.map((c) => {
-      const pct = Math.round((c.total / total) * 100);
-      const w = Math.max((c.total / max) * 100, 3);
-      const col = categoryColor(c.category)[1];
-      return `<div class="lstat-row">`
-        + `<span class="lstat-name"><i class="lstat-dot" style="background:${col}"></i>${textToHtml(c.category)}</span>`
-        + `<span class="lstat-bar"><span class="lstat-bar-fill" style="width:${w}%;background:${col}"></span></span>`
-        + `<span class="lstat-amt">${formatWon(c.total)} <em>${pct}%</em></span>`
-        + `</div>`;
-    }).join('');
-    body = `<div class="lstat-body">`
-      + `<div class="lstat-donut" style="background:conic-gradient(${segs})"><div class="lstat-hole"><span>${label}</span><strong>${formatWon(total)}</strong></div></div>`
-      + `<div class="lstat-rows">${rows}</div>`
+  const flow = s.income + s.expense;
+  const GREEN = 'var(--success)', RED = 'var(--danger)';
+  const both = s.income > 0 && s.expense > 0;
+  // 도넛 두 조각(수입 초록 / 지출 빨강) + 사이 1.5deg 표면색 간격
+  let acc = 0; const stops = [];
+  const pushArc = (amt, col) => {
+    if (amt <= 0) return;
+    const start = (acc / flow) * 360; acc += amt; const end = (acc / flow) * 360;
+    const gEnd = Math.max(start, both ? end - 1.5 : end);
+    stops.push(`${col} ${start}deg ${gEnd}deg`);
+    if (gEnd < end) stops.push(`var(--surface-2) ${gEnd}deg ${end}deg`);
+  };
+  pushArc(s.income, GREEN); pushArc(s.expense, RED);
+  const segs = stops.length ? stops.join(', ') : 'var(--surface-2) 0deg 360deg';
+  const balCls = s.balance >= 0 ? 'pos' : 'neg';
+  // 범례 그룹: 수입/지출 총액·흐름% + 하위 카테고리(이름·금액)
+  const group = (label, total, cats, dotCol, cls) => {
+    if (total <= 0) return '';
+    const pct = flow > 0 ? Math.round((total / flow) * 100) : 0;
+    const catRows = cats.map((c) =>
+      `<div class="lstat-cat"><span class="lstat-cat-name">${textToHtml(c.category)}</span>`
+      + `<span class="lstat-cat-amt">${formatWon(c.total)}</span></div>`).join('');
+    return `<div class="lstat-group ${cls}">`
+      + `<div class="lstat-grp-h"><span class="lstat-name"><i class="lstat-dot" style="background:${dotCol}"></i>${label}</span>`
+      + `<span class="lstat-amt">${formatWon(total)} <em>${pct}%</em></span></div>`
+      + (catRows ? `<div class="lstat-cats">${catRows}</div>` : '')
       + `</div>`;
-  }
-  box.innerHTML = head + body;
-  box.querySelectorAll('#lstat-type .seg-btn').forEach((b) => b.addEventListener('click', () => {
-    if (ledgerStatsType === b.dataset.t) return;
-    ledgerStatsType = b.dataset.t === 'income' ? 'income' : 'expense';
-    renderLedgerStats(ym); // 같은 ym 재사용 → 선택한 달 유지
-  }));
+  };
+  box.innerHTML = `<div class="lstat-head"><span>이 달 분석</span></div>`
+    + `<div class="lstat-body">`
+    + `<div class="lstat-donut" style="background:conic-gradient(${segs})"><div class="lstat-hole"><span>잔액</span><strong class="${balCls}">${formatWon(s.balance)}</strong></div></div>`
+    + `<div class="lstat-rows">`
+    + group('수입', s.income, sumByCategory(ledger, ym, 'income'), GREEN, 'income')
+    + group('지출', s.expense, sumByCategory(ledger, ym, 'expense'), RED, 'expense')
+    + `</div></div>`;
 }
 function renderLedger() {
   const monthEl = $('#ledger-month');
   if (monthEl && !monthEl.value) monthEl.value = monthKey(ymd(new Date()));
   const ym = (monthEl && monthEl.value) || monthKey(ymd(new Date()));
   const s = sumLedger(ledger, ym);
+  const debt = debtTotal(ledger); // 전체 누적 남은 빚
   $('#ledger-summary').innerHTML =
     `<div class="lsum income"><span>수입</span><strong>${formatWon(s.income)}</strong></div>` +
     `<div class="lsum expense"><span>지출</span><strong>${formatWon(s.expense)}</strong></div>` +
-    `<div class="lsum balance ${s.balance >= 0 ? 'pos' : 'neg'}"><span>잔액</span><strong>${formatWon(s.balance)}</strong></div>`;
+    `<div class="lsum balance ${s.balance >= 0 ? 'pos' : 'neg'}"><span>잔액</span><strong>${formatWon(s.balance)}</strong></div>` +
+    (debt > 0
+      ? `<div class="lsum debt"><span>남은 빚</span><strong>${formatWon(debt)}</strong></div>`
+      : `<div class="lsum debt clear"><span>남은 빚</span><strong>없음</strong></div>`);
   renderLedgerStats(ym);
   const list = $('#ledger-list'); list.innerHTML = '';
   let items = ledger.filter((it) => monthKey(it.date) === ym);
   if (!prefs.manual.ledger) items = items.sort((a, b) => b.date.localeCompare(a.date));
   if (!items.length) { list.innerHTML = '<div class="empty-hint">이 달 내역이 없어요.</div>'; return; }
   // 날짜별 순합계(그룹 헤더에 표시)
+  // 현금 흐름 부호: 수입·빌림(+) / 지출·상환(−)
+  const cashSign = (t) => (t === 'income' || t === 'debt') ? 1 : -1;
   const dayNet = {};
-  for (const it of items) dayNet[it.date] = (dayNet[it.date] || 0) + (it.type === 'income' ? 1 : -1) * (Number(it.amount) || 0);
+  for (const it of items) dayNet[it.date] = (dayNet[it.date] || 0) + cashSign(it.type) * (Number(it.amount) || 0);
   let curDate = null;
   for (const it of items) {
     // 날짜가 바뀌면 그룹 헤더 삽입 (반복 MM-DD 대신)
@@ -1676,12 +2183,13 @@ function renderLedger() {
     const row = document.createElement('div');
     row.className = 'ledger-row ' + it.type;
     row.dataset.id = it.id;
-    const catName = it.category || (it.type === 'income' ? '수입' : '지출');
+    const typeLabel = { income: '수입', expense: '지출', debt: '빌림', repay: '상환' };
+    const catName = it.category || typeLabel[it.type] || '지출';
     const [cbg, cfg] = categoryColor(catName); // 통계 도넛과 같은 색 언어
     const cat = document.createElement('span'); cat.className = 'lr-cat'; cat.textContent = catName;
     cat.style.background = cbg; cat.style.color = cfg;
     const memo = document.createElement('span'); memo.className = 'lr-memo'; memo.textContent = it.memo || '';
-    const amt = document.createElement('span'); amt.className = 'lr-amt'; amt.textContent = (it.type === 'income' ? '+' : '-') + formatWon(it.amount);
+    const amt = document.createElement('span'); amt.className = 'lr-amt'; amt.textContent = (cashSign(it.type) > 0 ? '+' : '-') + formatWon(it.amount);
     const del = document.createElement('button'); del.className = 'mini-del'; del.textContent = '×';
     del.addEventListener('click', (e) => { e.stopPropagation(); ledger = ledger.filter((x) => x.id !== it.id); scheduleSave(); renderLedger(); });
     row.classList.add('lr-clickable');
@@ -1694,10 +2202,36 @@ function renderLedger() {
 
 // ---- 가계부 내역 추가/수정 모달 (작업 모달과 같은 패턴) ----
 let editingLedgerId = null;
+const LEDGER_TYPES = ['income', 'expense', 'debt', 'repay'];
+// 2단 토글 상태: 흐름(in=들어옴/out=나감) × 성격(normal=일반/debt=빚)
+let ledgerFlow = 'out';     // 기본 지출
+let ledgerNature = 'normal';
+// 흐름+성격 → 내부 type (저장/집계용 값은 그대로 유지)
+function computeLedgerType() {
+  if (ledgerFlow === 'in') return ledgerNature === 'debt' ? 'debt' : 'income';   // 빌림 / 수입
+  return ledgerNature === 'debt' ? 'repay' : 'expense';                          // 상환 / 지출
+}
+// type → 흐름/성격 (모달 열 때 역매핑)
+function typeToFlowNature(t) {
+  switch (t) {
+    case 'income': return ['in', 'normal'];
+    case 'debt': return ['in', 'debt'];
+    case 'repay': return ['out', 'debt'];
+    default: return ['out', 'normal']; // expense
+  }
+}
+// 두 토글 버튼의 선택 표시 갱신
+function refreshLedgerToggles() {
+  const ft = $('#lm-flow-toggle');
+  if (ft) ft.querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('on', x.dataset.flow === ledgerFlow));
+  const nt = $('#lm-nature-toggle');
+  if (nt) nt.querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('on', x.dataset.nature === ledgerNature));
+}
 function setLedgerModalType(t) {
-  ledgerType = (t === 'income') ? 'income' : 'expense';
-  const tg = $('#lm-type-toggle');
-  if (tg) tg.querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('on', x.dataset.t === ledgerType));
+  const type = LEDGER_TYPES.includes(t) ? t : 'expense';
+  [ledgerFlow, ledgerNature] = typeToFlowNature(type);
+  ledgerType = type;
+  refreshLedgerToggles();
 }
 function openLedgerModal(id) {
   const it = id ? ledger.find((x) => x.id === id) : null;
@@ -1799,26 +2333,34 @@ function renderWorks() {
     bar.appendChild(fill);
     const range = document.createElement('input'); range.type = 'range'; range.min = '0'; range.max = '100'; range.step = '5'; range.value = String(pct);
     const pctLabel = document.createElement('span'); pctLabel.className = 'dl-pct'; pctLabel.textContent = pct + '%';
-    range.addEventListener('input', () => { it.progress = Number(range.value); fill.style.width = it.progress + '%'; pctLabel.textContent = it.progress + '%'; scheduleSave(); });
-    prog.append(bar, range, pctLabel);
+    const stForPct = (v) => (v >= 100 ? '완료' : v <= 0 ? '대기' : '진행중');
+    // 진행도 = 슬라이더 하나로 통합. 상태는 슬라이더 값으로 자동 결정되어 상태점(dot)·상태 라벨로 표시.
+    const statLabel = document.createElement('span'); statLabel.className = 'dl-stat'; statLabel.textContent = stForPct(pct);
+    const setDot = (st) => { dot.className = 'dl-sdot st-' + (st === '완료' ? 'done' : st === '진행중' ? 'prog' : 'wait'); dot.title = st; statLabel.textContent = st; };
+    let rangeRaf = null;
+    range.addEventListener('input', () => { // 드래그 중: 진행률 미리보기(저장 X). rAF로 묶어 레이아웃 스래싱 방지
+      if (rangeRaf) cancelAnimationFrame(rangeRaf);
+      rangeRaf = requestAnimationFrame(() => {
+        const v = Number(range.value); fill.style.width = v + '%'; pctLabel.textContent = v + '%';
+        setDot(stForPct(v));
+      });
+    });
+    range.addEventListener('change', () => { commitWork(it, stForPct(Number(range.value)), Number(range.value)); }); // 놓으면 상태 자동 + 저장/재렌더
+    prog.append(bar, range, statLabel, pctLabel);
     body.append(titleRow, sub, prog);
     // 제목/정보줄 클릭 → 편집 모달 (진행률 슬라이더 영역은 제외)
     body.addEventListener('click', (e) => { if (e.target.closest('.dl-progress')) return; openWorkModal(it.id); });
 
-    // 상태 셀렉트 (변경용)
-    const sel = document.createElement('select'); sel.className = 'mini-select dl-status';
-    for (const st of WORK_STATUS) { const o = document.createElement('option'); o.value = st; o.textContent = st; if (it.status === st) o.selected = true; sel.appendChild(o); }
-    sel.addEventListener('change', () => { it.status = sel.value; it.done = sel.value === '완료'; setWorkPaid(it, it.done); }); // 완료 → 가계부 수입 자동 기록(해제 시 회수). 저장·재렌더는 setWorkPaid가
-
     // 우측: 금액(우측정렬) + D-day 배지
     const right = document.createElement('div'); right.className = 'dl-right';
     if (Number(it.amount) > 0) { const a = document.createElement('span'); a.className = 'dl-amt'; a.textContent = formatWon(it.amount); right.appendChild(a); }
-    const badge = document.createElement('span'); badge.className = 'dl-badge ' + cls; badge.textContent = doneStatus ? '완료' : (n === null ? '' : ddayLabel(n));
+    // 상태는 슬라이더 옆(dl-stat)에서 표시 → 완료 시 오른쪽 '완료' 배지는 중복이라 생략. 미완료는 D-day만 표시.
+    const badge = document.createElement('span'); badge.className = 'dl-badge ' + cls; badge.textContent = doneStatus ? '' : (n === null ? '' : ddayLabel(n));
     if (badge.textContent) right.appendChild(badge);
 
     const del = document.createElement('button'); del.className = 'mini-del'; del.textContent = '×';
     del.addEventListener('click', () => deleteWork(it.id));
-    row.append(body, sel, right, del); // 입금/미수금 버튼 제거 — 완료 상태가 곧 가계부 수입
+    row.append(body, right, del); // 진행도=슬라이더 하나로 통합(상태 드롭다운 제거), 완료 상태가 곧 가계부 수입
     list.appendChild(row);
   }
   filterCurrentRows();
@@ -1843,6 +2385,17 @@ function setWorkPaid(w, paid) {
   }
   w.paid = !!paid;
   scheduleSave(); renderWorks(); renderLedger();
+}
+// 작업 진행률·상태 통합 커밋: 상태와 수동 슬라이더를 하나로(완료=100, 대기=0, 그외=진행중).
+// 완료 상태가 바뀌면 setWorkPaid가 가계부 연동+저장+재렌더, 아니면 직접 저장+재렌더.
+function commitWork(it, status, progress) {
+  if (!it) return;
+  const wasDone = it.status === '완료';
+  it.status = status;
+  it.progress = Math.max(0, Math.min(100, Number(progress) || 0));
+  it.done = status === '완료';
+  if ((status === '완료') !== wasDone) setWorkPaid(it, it.done);
+  else { scheduleSave(); renderWorks(); }
 }
 
 // ---- 작업 항목 편집 모달 (메모 포함 전체 필드) ----
@@ -1881,6 +2434,10 @@ function saveWorkModal() {
     amount: Number($('#w-amount').value) || 0,
     notes: $('#w-notes').value.trim(),
   });
+  // 진행률·상태 통합: 상태에 맞춰 진행률 자동(완료100/대기0/진행중은 중간값 보정)
+  if (status === '완료') w.progress = 100;
+  else if (status === '대기') w.progress = 0;
+  else if (!(Number(w.progress) > 0 && Number(w.progress) < 100)) w.progress = 50;
   disarmPastWorkReminders(w); // 과거 마감으로 바꾼 알림은 다시 안 울리게
   setWorkPaid(w, status === '완료'); // 완료 = 가계부 수입 자동 기록(해제 시 회수) + 저장/렌더
   closeWorkModal();
@@ -2207,6 +2764,7 @@ function renderYouTube() {
   if (!playlist.length) { list.innerHTML = '<div class="empty-hint">유튜브 링크를 추가해 재생목록을 만들어보세요.</div>'; return; }
   for (const t of playlist) {
     const row = document.createElement('div'); row.className = 'yt-row' + (t.id === ytCurrent ? ' playing' : ''); row.dataset.id = t.id;
+    const grip = document.createElement('span'); grip.className = 'yt-drag'; grip.title = '끌어서 순서 변경'; grip.innerHTML = icon('grip');
     const play = document.createElement('button'); play.className = 'yt-play ico'; play.innerHTML = icon('play');
     play.title = '노래 재생 (오디오)';
     play.addEventListener('click', () => playTrack(t.id));
@@ -2214,7 +2772,7 @@ function renderYouTube() {
     name.addEventListener('click', () => playTrack(t.id));
     const del = document.createElement('button'); del.className = 'mini-del'; del.textContent = '×';
     del.addEventListener('click', () => { playlist = playlist.filter((x) => x.id !== t.id); if (ytCurrent === t.id) ytStop(); scheduleSave(); renderYouTube(); });
-    row.append(play, name, del);
+    row.append(grip, play, name, del);
     list.appendChild(row);
   }
   filterCurrentRows();
@@ -2577,6 +3135,7 @@ function bindUI() {
     else if (!$('#settings-modal').hidden) closeSettingsModal();
     else if (!$('#banner-modal').hidden) closeBannerModal();
     else if ($('#note-modal') && !$('#note-modal').hidden) closeNoteModal();
+    else if ($('#todo-modal') && !$('#todo-modal').hidden) closeTodoModal();
   });
 
   // 작업 편집 모달
@@ -2594,6 +3153,11 @@ function bindUI() {
   const rm = $('#recurring-modal'); if (rm) rm.addEventListener('click', (e) => { if (e.target === rm) closeRecurringModal(); });
   const rp = $('#rec-prev'); if (rp) rp.addEventListener('click', () => { recMonth = new Date(recMonth.getFullYear(), recMonth.getMonth() - 1, 1); renderRecGrid(); });
   const rn = $('#rec-next'); if (rn) rn.addEventListener('click', () => { recMonth = new Date(recMonth.getFullYear(), recMonth.getMonth() + 1, 1); renderRecGrid(); });
+
+  // 일정 상세 패널 버튼
+  { const c = $('#sd-close'); if (c) c.addEventListener('click', closeEventDetail); }
+  { const e = $('#sd-edit'); if (e) e.addEventListener('click', () => { if (selectedEventId != null) openModal(selectedEventId); }); }
+  { const d = $('#sd-delete'); if (d) d.addEventListener('click', () => { if (selectedEventId != null && confirm('이 일정을 삭제할까요?')) deleteEvent(selectedEventId); }); }
 
   $('#add-event-btn').addEventListener('click', () => openModal(null));
   $('#prev-week').addEventListener('click', () => { if (calMode === 'month') miniMonth = new Date(miniMonth.getFullYear(), miniMonth.getMonth() - 1, 1); else weekStart = addDays(weekStart, -7); render(); });
@@ -2640,6 +3204,7 @@ function bindUI() {
   const cGrad = $('#c-gradient');
   if (cGrad) cGrad.addEventListener('change', () => { colors.gradient = cGrad.checked; applyColors(colors); saveColors(); });
   $('#c-reset').addEventListener('click', resetColors);
+  { const ps = $('#preset-save'); if (ps) ps.addEventListener('click', saveCurrentPreset); }
   $('#c-title').addEventListener('input', () => { applyTitle($('#c-title').value); scheduleSave(); });
   $('#data-export').addEventListener('click', exportData);
   $('#data-import').addEventListener('click', importData);
@@ -2705,6 +3270,39 @@ function bindUI() {
   // 스티커 버튼 툴바 숨기기 토글
   const hst = $('#pref-hide-sticker-tools');
   if (hst) hst.addEventListener('change', () => { prefs.hideStickerTools = hst.checked; document.body.classList.toggle('hide-sticker-tools', hst.checked); scheduleSave(); });
+  // 부팅 시 자동 실행 토글
+  const al = $('#pref-auto-launch');
+  if (al) al.addEventListener('change', () => {
+    prefs.autoLaunch = al.checked; scheduleSave();
+    if (window.api.app && window.api.app.setAutoLaunch) window.api.app.setAutoLaunch(al.checked);
+  });
+  // 투두 자동 미룸 토글
+  const ac = $('#pref-todo-autocarry');
+  if (ac) ac.addEventListener('change', () => {
+    prefs.autoCarry = ac.checked; scheduleSave();
+    if (ac.checked && rolloverTodos()) { scheduleSave(); renderTodos(); render(); } // 켜는 순간 밀린 할일을 오늘로 반영
+  });
+  // 글꼴 추가
+  const fontAdd = $('#font-add');
+  if (fontAdd) fontAdd.addEventListener('click', async () => {
+    if (!(window.api.font && window.api.font.add)) { toast('업데이트가 필요해요(글꼴 기능).'); return; }
+    const r = await window.api.font.add();
+    if (r && r.ok) {
+      await loadUserFonts(); // 실패하면 loadUserFonts가 "불러올 수 없어요" 토스트를 이미 띄움
+      if (loadedFontNames.has(r.name)) { // 실제 로드 성공한 경우에만 적용/성공 안내
+        prefs.activeFont = r.name; applyFont(); scheduleSave();
+        toast('글꼴이 추가됐어요: ' + r.name);
+      }
+      renderFontSettings();
+    } else if (r && r.error && r.error !== 'CANCELED') toast('글꼴 추가 실패: ' + r.error);
+  });
+  // 주 시작 요일 (월요일/일요일)
+  const wsSeg = $('#pref-weekstart');
+  if (wsSeg) wsSeg.querySelectorAll('.seg-btn').forEach((b) => b.addEventListener('click', () => {
+    prefs.weekStart = Number(b.dataset.ws) === 0 ? 0 : 1;
+    weekStart = startOfWeek(new Date());
+    scheduleSave(); syncShellControls(); render();
+  }));
 
   // 투두리스트 날짜 이동 (미니 달력 제거 → 날짜 스테퍼)
   const todoStep = (delta) => { selectedDay = ymd(addDays(new Date(selectedDay + 'T00:00:00'), delta)); renderTodos(); };
@@ -2742,8 +3340,17 @@ function bindUI() {
   const lmCancel = $('#lm-cancel'); if (lmCancel) lmCancel.addEventListener('click', closeLedgerModal);
   const lmDel = $('#lm-del'); if (lmDel) lmDel.addEventListener('click', () => { if (editingLedgerId) { ledger = ledger.filter((x) => x.id !== editingLedgerId); scheduleSave(); renderLedger(); } closeLedgerModal(); });
   const lmModal = $('#ledger-modal'); if (lmModal) lmModal.addEventListener('click', (e) => { if (e.target === lmModal) closeLedgerModal(); });
-  const lmToggle = $('#lm-type-toggle');
-  if (lmToggle) lmToggle.querySelectorAll('.seg-btn').forEach((b) => b.addEventListener('click', () => setLedgerModalType(b.dataset.t)));
+  // 가계부 2단 토글: 흐름(들어옴/나감) × 성격(일반/빚) → 내부 type 재계산
+  const lmFlow = $('#lm-flow-toggle');
+  if (lmFlow) lmFlow.querySelectorAll('.seg-btn').forEach((b) => b.addEventListener('click', () => {
+    ledgerFlow = (b.dataset.flow === 'in') ? 'in' : 'out';
+    ledgerType = computeLedgerType(); refreshLedgerToggles();
+  }));
+  const lmNature = $('#lm-nature-toggle');
+  if (lmNature) lmNature.querySelectorAll('.seg-btn').forEach((b) => b.addEventListener('click', () => {
+    ledgerNature = (b.dataset.nature === 'debt') ? 'debt' : 'normal';
+    ledgerType = computeLedgerType(); refreshLedgerToggles();
+  }));
   $('#ledger-month').addEventListener('change', renderLedger);
 
   // 작업 필터: 월 선택 / 전체·주간 토글
@@ -2826,7 +3433,7 @@ function bindUI() {
   });
 
   // 꾹 눌러 드래그로 순서 바꾸기
-  enableReorder($('#yt-list'), '.yt-row', (ids) => { playlist = reorderByIds(playlist, ids); scheduleSave(); renderYouTube(); });
+  enableReorder($('#yt-list'), '.yt-row', (ids) => { playlist = reorderByIds(playlist, ids); scheduleSave(); renderYouTube(); }, '.yt-drag');
   enableReorder($('#notes-grid'), '.note-card', (ids) => { notes = reorderByIds(notes, ids); scheduleSave(); renderNotes(); });
   enableReorder($('#ledger-list'), '.ledger-row', (ids) => { ledger = reorderByIds(ledger, ids); prefs.manual.ledger = true; scheduleSave(); renderLedger(); });
   enableReorder($('#deadline-list'), '.deadline-row', (ids) => { works = reorderByIds(works, ids); prefs.manual.works = true; scheduleSave(); renderWorks(); });
@@ -2841,7 +3448,8 @@ function bindUI() {
   enableContextDelete($('#deadline-list'), '.deadline-row', (id) => deleteWork(id));
   enableContextDelete($('#notes-grid'), '.note-card', (id) => { notes = notes.filter((x) => x.id !== id); scheduleSave(); renderNotes(); });
   enableContextDelete($('#yt-list'), '.yt-row', (id) => { playlist = playlist.filter((x) => x.id !== id); if (ytCurrent === id) ytStop(); scheduleSave(); renderYouTube(); });
-  enableContextDelete($('#day-cols'), '.event', (id) => deleteEvent(id));
+  // 주간 뷰 일정 우클릭 → 편집/옮기기/삭제 메뉴 (위임 바인딩)
+  enableEventContextMenu($('#day-cols'), '.event');
   // "자동 정렬" 복귀 버튼
   const autoBtn = (sel, key, render) => { const b = $(sel); if (b) b.addEventListener('click', () => { prefs.manual[key] = false; scheduleSave(); render(); }); };
   autoBtn('#ledger-auto', 'ledger', renderLedger);
@@ -2852,6 +3460,12 @@ function bindUI() {
   $('#note-modal-close').addEventListener('click', closeNoteModal);
   $('#note-modal-done').addEventListener('click', closeNoteModal);
   $('#note-modal').addEventListener('click', (e) => { if (e.target === $('#note-modal')) closeNoteModal(); });
+  // 투두 수정 모달
+  const tmClose = $('#todo-modal-close'); if (tmClose) tmClose.addEventListener('click', closeTodoModal);
+  const tmSave = $('#todo-m-save'); if (tmSave) tmSave.addEventListener('click', saveTodoModal);
+  const tmDel = $('#todo-m-del'); if (tmDel) tmDel.addEventListener('click', delTodoFromModal);
+  const tmOv = $('#todo-modal'); if (tmOv) tmOv.addEventListener('click', (e) => { if (e.target === tmOv) closeTodoModal(); });
+  const tmTitle = $('#todo-m-title'); if (tmTitle) tmTitle.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); saveTodoModal(); } });
 
   // 홈 배너 / 편집 모달 / 스티커
   $('#banner-edit').addEventListener('click', openBannerModal);
@@ -2879,7 +3493,16 @@ function bindUI() {
 
   // 상단바: 검색 · 설정 · 사용자 칩
   const ts = $('#top-search');
-  if (ts) ts.addEventListener('input', () => { searchText = ts.value; applySearch(); });
+  if (ts) {
+    // 검색 디바운스 — 빠르게 타이핑해도 마지막 입력 후 1회만 반영(매 키 full render 방지, 즉각적인 체감).
+    // IME 조합 중 input은 무시(겹받침 끊김 방지), 조합이 끝나면(compositionend) 디바운스로 반영.
+    let searchDeb = null;
+    const runSearch = () => { searchText = ts.value; applySearch(); };
+    const debSearch = () => { if (searchDeb) clearTimeout(searchDeb); searchDeb = setTimeout(runSearch, 120); };
+    ts.addEventListener('input', (e) => { if (e.isComposing) return; debSearch(); });
+    ts.addEventListener('compositionend', debSearch);
+  }
+  const bpc = $('#btn-preset-cycle'); if (bpc) bpc.addEventListener('click', cyclePreset);
   const bst = $('#btn-settings-top'); if (bst) bst.addEventListener('click', openSettingsModal);
   const uc = $('#user-chip'); if (uc) uc.addEventListener('click', openSettingsModal);
 
@@ -2988,7 +3611,13 @@ async function init() {
   prefs.windowTransparent = (typeof p.windowTransparent === 'boolean') ? p.windowTransparent : false;
   prefs.notifyDeadlines = (typeof p.notifyDeadlines === 'boolean') ? p.notifyDeadlines : true;
   prefs.hideStickerTools = (typeof p.hideStickerTools === 'boolean') ? p.hideStickerTools : false;
+  prefs.autoLaunch = (typeof p.autoLaunch === 'boolean') ? p.autoLaunch : false;
+  prefs.autoCarry = (typeof p.autoCarry === 'boolean') ? p.autoCarry : true;
+  prefs.activeFont = (typeof p.activeFont === 'string') ? p.activeFont : '';
+  prefs.weekStart = (p.weekStart === 0) ? 0 : 1;
   prefs.hideDoneWorks = (typeof p.hideDoneWorks === 'boolean') ? p.hideDoneWorks : false;
+  prefs.customPresets = Array.isArray(p.customPresets) ? p.customPresets.filter((x) => x && x.colors).slice(0, 9) : [];
+  prefs.achieveCollapsed = (typeof p.achieveCollapsed === 'boolean') ? p.achieveCollapsed : false;
   prefs.deadlineNotifyTime = /^([01]?\d|2[0-3]):[0-5]\d$/.test(p.deadlineNotifyTime) ? p.deadlineNotifyTime : '09:00';
   prefs.uiRevamp = p.uiRevamp || '';
   firedReminders = (data && data.firedReminders && typeof data.firedReminders === 'object') ? data.firedReminders : {};
@@ -3007,8 +3636,11 @@ async function init() {
   applyTitle(prefs.appTitle);
   applyGlassCss(); // 불투명/투명 표면 알파를 즉시 반영 (시작 시 깜빡임 방지)
   applyFontScale(); // 저장된 글씨 크기 적용
+  applyFont(); loadUserFonts(); // 사용자 지정 글꼴 적용 + @font-face 주입
+  weekStart = startOfWeek(new Date()); // 복원된 주 시작요일로 이번 주 재계산
   applyShell(); // 창 배율/재질을 네이티브 창과 동기화 (materialOk 확정 후 재적용)
   document.body.classList.toggle('hide-sticker-tools', !!prefs.hideStickerTools); // 스티커 버튼 툴바 표시 여부
+  if (window.api.app && window.api.app.setAutoLaunch) window.api.app.setAutoLaunch(!!prefs.autoLaunch); // OS 자동실행 상태를 설정과 동기화
   injectIcons();
 
   deadlineMonth = monthKey(ymd(new Date())); // 마감 기본: 이번 달
@@ -3054,7 +3686,7 @@ if (typeof module !== 'undefined' && module.exports) {
     fmt12, weekRangeLabel, minutesToTop, categoryColor, migrate,
     hexToRgb, luminance, idealText,
     monthGrid, recurringDueOn, formatWon, monthKey, sumLedger, sumByCategory,
-    daysUntil, ddayLabel, computeStreak, icon, parseYouTube, textToHtml, migrateWork, loadWorks,
+    daysUntil, ddayLabel, calSideItems, computeStreak, icon, parseYouTube, textToHtml, migrateWork, loadWorks, fontFormat,
     mix, stripHtml, ytWatchUrl, nextTrackId, prevTrackId, resolveNextId, fmtDur, wrapIndex, reorderByIds, VIEW_COLORS, VIEW_META, viewAccent,
     clampInt, eventRemindKey, eventRemindAt, deadlineRemindAt, dueReminders,
     DAY_START, DAY_END, HOUR_HEIGHT,

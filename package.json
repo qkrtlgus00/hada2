@@ -1,6 +1,6 @@
 {
   "name": "hada2",
-  "version": "1.15.6",
+  "version": "1.16.0",
   "description": "가볍고 예쁜 할 일/메모 관리 데스크톱 앱 (Electron)",
   "main": "src/main.js",
   "scripts": {
@@ -22,9 +22,20 @@
     "productName": "하다",
     "executableName": "hada2",
     "artifactName": "hada2-Setup-${version}.${ext}",
-    "files": ["src/**/*", "package.json"],
-    "directories": { "output": "dist", "buildResources": "build" },
-    "win": { "target": ["nsis"], "icon": "build/icon.png" },
+    "files": [
+      "src/**/*",
+      "package.json"
+    ],
+    "directories": {
+      "output": "dist",
+      "buildResources": "build"
+    },
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "build/icon.png"
+    },
     "nsis": {
       "oneClick": true,
       "perMachine": false,
@@ -33,6 +44,10 @@
       "deleteAppDataOnUninstall": false,
       "include": "build/installer.nsh"
     },
-    "publish": { "provider": "github", "owner": "qkrtlgus00", "repo": "hada2" }
+    "publish": {
+      "provider": "github",
+      "owner": "qkrtlgus00",
+      "repo": "hada2"
+    }
   }
 }

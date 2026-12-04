@@ -73,5 +73,20 @@ contextBridge.exposeInMainWorld('api', {
   update: {
     check: () => ipcRenderer.invoke('update:check'),
     apply: () => ipcRenderer.invoke('update:apply'),
+    /** 설치본 수동 업데이트 확인(electron-updater, 네이티브 안내창) */
+    manual: () => ipcRenderer.invoke('update:manual'),
+  },
+
+  /** 앱 시작 옵션 (부팅 시 자동 실행) */
+  app: {
+    setAutoLaunch: (on) => ipcRenderer.invoke('app:setAutoLaunch', on),
+    getAutoLaunch: () => ipcRenderer.invoke('app:getAutoLaunch'),
+  },
+
+  /** 사용자 글꼴 추가/목록/삭제 */
+  font: {
+    add: () => ipcRenderer.invoke('font:add'),
+    list: () => ipcRenderer.invoke('font:list'),
+    delete: (file) => ipcRenderer.invoke('font:delete', file),
   },
 });
