@@ -752,11 +752,6 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 7px; }
 
 /* ===== 일정: 2열 레이아웃 ===== */
 .cal-layout { flex: 1 1 auto; display: flex; min-height: 0; }
-.schedule-left {
-  width: 300px; flex: 0 0 auto; border-top: 1px solid var(--border);
-  border-right: 1px solid var(--border); padding: 14px; overflow-y: auto;
-  display: flex; flex-direction: column; gap: 12px;
-}
 .schedule-right { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
 
 /* 일정 클릭 → 옆 상세 패널 */
@@ -863,6 +858,9 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 7px; }
 .cal-cell:hover { border-color: var(--primary); }
 .cal-cell.out { opacity: .45; }
 .cal-cell.today { box-shadow: inset 0 0 0 2px var(--primary); }
+/* 월간 드래그 이동: 드롭 대상 칸 강조 + 떠다니는 칩 고스트 */
+.cal-cell.drop-target { background: color-mix(in srgb, var(--primary) 16%, var(--surface-2)); box-shadow: inset 0 0 0 2px var(--primary); }
+.cal-chip-ghost { position: fixed; z-index: 9999; pointer-events: none; opacity: .9; box-shadow: var(--shadow); max-width: 180px; }
 .cal-cell-num { font-size: calc(12px * var(--fs)); color: var(--text-dim); font-weight: 600; }
 .cal-cell.today .cal-cell-num { color: var(--primary); }
 .cal-chip { font-size: calc(11px * var(--fs)); border-radius: 5px; padding: 1px 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
@@ -987,16 +985,10 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 7px; }
 .ledger-row:hover { background: var(--surface-2); border-radius: 8px; }
 .ledger-row.lr-clickable { cursor: pointer; }
 /* 우클릭 삭제 메뉴 (커서 위치 팝업) */
-.ctx-menu { position: fixed; z-index: 300; background: var(--panel); border: 1px solid var(--grid-line); border-radius: 10px; box-shadow: var(--shadow); padding: 4px; min-width: 88px; }
+.ctx-menu { position: fixed; z-index: 9999; background: var(--panel); border: 1px solid var(--grid-line); border-radius: 10px; box-shadow: var(--shadow); padding: 4px; min-width: 88px; }
 .ctx-menu button { display: block; width: 100%; text-align: left; border: none; background: transparent; color: var(--text); font-size: calc(13px * var(--fs)); font-family: inherit; padding: 7px 12px; border-radius: 7px; cursor: pointer; }
 .ctx-menu button.danger { color: var(--danger); }
 .ctx-menu button:hover { background: var(--surface); }
-/* 일정 옮기기 미니 팝업 */
-.ctx-menu.ctx-move { min-width: 164px; padding: 8px; }
-.ctx-move .ctx-move-lab { font-size: calc(12px * var(--fs)); color: var(--text-dim); margin: 0 2px 6px; }
-.ctx-move input[type="date"] { width: 100%; box-sizing: border-box; font-family: inherit; font-size: calc(13px * var(--fs)); padding: 6px 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface-2); color: var(--text); margin-bottom: 6px; }
-.ctx-move button { text-align: center; background: var(--accent); color: #fff; font-weight: 600; }
-.ctx-move button:hover { filter: brightness(1.05); background: var(--accent); }
 .ledger-row .lr-ico .ic-svg { width: 18px; height: 18px; }
 /* 표 헤더 행 (참고 ALL FILES) */
 .ledger-head {
@@ -1101,9 +1093,9 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 7px; }
 
 /* 스크롤바 */
 .cal-body::-webkit-scrollbar, .sidebar::-webkit-scrollbar,
-.view-pad::-webkit-scrollbar, .schedule-left::-webkit-scrollbar { width: 8px; height: 8px; }
+.view-pad::-webkit-scrollbar { width: 8px; height: 8px; }
 .cal-body::-webkit-scrollbar-thumb, .sidebar::-webkit-scrollbar-thumb,
-.view-pad::-webkit-scrollbar-thumb, .schedule-left::-webkit-scrollbar-thumb {
+.view-pad::-webkit-scrollbar-thumb {
   background: var(--track); border-radius: 8px;
 }
 
@@ -1118,9 +1110,13 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 7px; }
 
 /* ===== 마감 진행도 ===== */
 .dl-progress { display: flex; align-items: center; gap: 8px; margin-top: 7px; }
-.dl-bar { flex: 1; height: 4px; background: var(--track); border-radius: 999px; overflow: hidden; }
-.dl-bar-fill { height: 100%; background: var(--accent); border-radius: 999px; transition: width .1s; }
-.dl-progress input[type="range"] { width: 96px; accent-color: var(--primary); flex: 0 0 auto; }
+/* 게이지 바 하나: range 자체가 진행바(채움=상태색) + 드래그 손잡이 */
+.dl-range { -webkit-appearance: none; appearance: none; flex: 1; min-width: 0; height: 8px; border-radius: 999px; cursor: pointer; margin: 0;
+  background: linear-gradient(to right, var(--fillcol, var(--accent)) 0 var(--p, 0%), var(--track) var(--p, 0%) 100%); }
+.dl-range::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 16px; height: 16px; border-radius: 50%;
+  background: #fff; border: 2px solid var(--fillcol, var(--accent)); box-shadow: 0 1px 3px rgba(24,28,48,.25); cursor: grab; }
+.dl-range::-webkit-slider-thumb:active { cursor: grabbing; }
+.dl-range:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .dl-stat { font-size: calc(11px * var(--fs)); color: var(--text-dim); flex: 0 0 auto; min-width: 34px; text-align: center; }
 .dl-pct { font-size: calc(11px * var(--fs)); color: var(--text-dim); width: 36px; text-align: right; flex: 0 0 auto; }
 /* 작업 카드: 제목/정보줄 클릭 → 편집 모달 */
@@ -1275,14 +1271,10 @@ body.hide-sticker-tools .st-handle { display: none !important; }
 .note-editor ul, .note-editor ol { margin: 4px 0; padding-left: 22px; }
 
 /* 반응형 */
-@media (max-width: 860px) {
-  .schedule-left { width: 240px; }
-}
 @media (max-width: 720px) {
   .sidebar { width: 64px; }
   .side-nav li span:not(.ico), .nav-label, .brand-title { display: none; }
   .side-nav li { justify-content: center; }
   .cal-layout { flex-direction: column; }
-  .schedule-left { width: auto; border-right: none; }
   .schedule-detail { width: auto; border-left: none; max-height: 40vh; }
 }

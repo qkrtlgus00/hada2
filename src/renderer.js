@@ -645,6 +645,7 @@ function renderDays() {
     const dateStr = ymd(d);
     const col = document.createElement('div');
     col.className = 'day-col' + (dateStr === today ? ' today' : '');
+    col.dataset.date = dateStr; // 빈칸 우클릭(새 일정 추가)용 날짜
 
     for (let h = DAY_START; h <= DAY_END; h++) {
       const line = document.createElement('div');
@@ -719,6 +720,7 @@ function renderMonth() {
     const cellYmd = `${c.y}-${String(c.m + 1).padStart(2, '0')}-${String(c.d).padStart(2, '0')}`;
     const cell = document.createElement('div');
     cell.className = 'cal-cell' + (c.inMonth ? '' : ' out') + (cellYmd === today ? ' today' : '');
+    cell.dataset.ymd = cellYmd; // 빈칸 우클릭(새 일정 추가)용 날짜
     const num = document.createElement('div'); num.className = 'cal-cell-num'; num.textContent = c.d;
     cell.appendChild(num);
     const evs = visibleEventsForDate(cellYmd);
@@ -732,9 +734,10 @@ function renderMonth() {
       chip.style.background = bg; chip.style.color = fg;
       chip.textContent = ((ev.repeat && ev.repeat !== 'none') ? '🔁 ' : '') + ev.title;
       chip.title = `${fmt12(ev.start)} ${ev.title}`;
-      chip.dataset.id = ev.id;
+      chip.dataset.id = ev.id; chip.dataset.kind = 'event';
       chip.addEventListener('click', (e) => { e.stopPropagation(); showEventDetail(ev.id); });
       chip.addEventListener('contextmenu', (e) => { e.preventDefault(); e.stopPropagation(); showEventCtxMenu(ev.id, e.clientX, e.clientY); });
+      // 월간: 칩을 끌어서 다른 날짜 칸으로 이동 (enableMonthEventDrag가 #cal-month-grid에 위임 처리)
       cell.appendChild(chip); shown++;
     }
     for (const t of ctd) {
@@ -742,6 +745,7 @@ function renderMonth() {
       const chip = document.createElement('div'); chip.className = 'cal-chip cal-chip-todo' + (t.done ? ' done' : '');
       chip.textContent = '✓ ' + (t.title || '');
       chip.title = '할 일 · ' + (t.title || '');
+      chip.dataset.id = t.id; chip.dataset.kind = 'todo'; // 끌어서 날짜 이동
       chip.addEventListener('click', (e) => { e.stopPropagation(); selectedDay = cellYmd; activateNavByTarget('todos'); });
       cell.appendChild(chip); shown++;
     }
@@ -751,6 +755,7 @@ function renderMonth() {
       const chip = document.createElement('div'); chip.className = 'cal-chip cal-chip-work' + (w.done ? ' done' : '');
       chip.textContent = (w.title || '') + dd;
       chip.title = '작업 · ' + (w.title || '');
+      chip.dataset.id = w.id; chip.dataset.kind = 'work'; // 끌어서 마감일 이동
       chip.addEventListener('click', (e) => { e.stopPropagation(); activateNavByTarget('deadlines'); });
       cell.appendChild(chip); shown++;
     }
@@ -1100,12 +1105,11 @@ function enableContextDelete(container, itemSel, onDelete) {
     showCtxMenu(e.clientX, e.clientY, () => onDelete(id));
   });
 }
-// 일정(이벤트) 우클릭 메뉴: 편집 / 옮기기 / 삭제
+// 일정(이벤트) 우클릭 메뉴: 편집 / 삭제 (이동은 '꾹 누르기'로 — 주간=드래그, 월간=롱프레스 날짜팝업)
 function showEventCtxMenu(id, x, y) {
   const ev = events.find((e) => e.id === id); if (!ev) return;
   showCtxMenu(x, y, [
     { label: '편집', onClick: () => openModal(id) },
-    { label: '옮기기', onClick: () => showMoveEventPopup(id, x, y) },
     { label: '삭제', danger: true, onClick: () => deleteEvent(id) },
   ]);
 }
@@ -1120,33 +1124,6 @@ function enableEventContextMenu(container, itemSel) {
     e.preventDefault();
     showEventCtxMenu(id, e.clientX, e.clientY);
   });
-}
-// '옮기기' — 커서 위치에 미니 날짜 선택 팝업. 확인 시 그 날짜로 이동(시간 유지).
-function showMoveEventPopup(id, x, y) {
-  const ev = events.find((e) => e.id === id); if (!ev) return;
-  closeCtxMenu();
-  const menu = document.createElement('div'); menu.className = 'ctx-menu ctx-move';
-  const lab = document.createElement('div'); lab.className = 'ctx-move-lab'; lab.textContent = '옮길 날짜';
-  const input = document.createElement('input'); input.type = 'date'; input.value = ev.date || ymd(new Date());
-  const ok = document.createElement('button'); ok.type = 'button'; ok.textContent = '이동';
-  const apply = () => {
-    const nd = input.value; closeCtxMenu();
-    if (nd && nd !== ev.date) { ev.date = nd; scheduleSave(); render(); toast('일정을 옮겼어요.'); }
-  };
-  ok.addEventListener('click', apply);
-  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); apply(); } });
-  menu.append(lab, input, ok);
-  document.body.appendChild(menu);
-  const w = menu.offsetWidth || 160, h = menu.offsetHeight || 80;
-  menu.style.left = Math.max(6, Math.min(x, window.innerWidth - w - 6)) + 'px';
-  menu.style.top = Math.max(6, Math.min(y, window.innerHeight - h - 6)) + 'px';
-  _ctxMenuEl = menu;
-  setTimeout(() => {
-    document.addEventListener('pointerdown', _ctxOutside, true);
-    document.addEventListener('scroll', closeCtxMenu, true);
-    document.addEventListener('keydown', _ctxKey, true);
-    input.focus();
-  }, 0);
 }
 function enableReorder(container, itemSel, commit, handleSel) {
   if (!container || container.dataset.reorderBound) return;
@@ -1219,10 +1196,10 @@ function enableEventDrag() {
   host.dataset.dragBound = '1';
   let timer = null, node = null, ev = null, dragging = false;
   let startX = 0, startY = 0, grabOffsetY = 0, durationM = 60, didDrag = false, lastDragEnd = 0;
-  let dropMins = 0, dropColIdx = 0;
+  let dropMins = 0, dropColIdx = 0, activePid = null;
   let resizing = false, startM = 0, dropEndMins = 0; // 아래 가장자리 길이 조절
   const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
-  const reset = () => { clearTimer(); node = null; ev = null; dragging = false; didDrag = false; resizing = false; };
+  const reset = () => { clearTimer(); node = null; ev = null; dragging = false; didDrag = false; resizing = false; activePid = null; };
   const startDrag = (pid) => {
     if (!node) return;
     dragging = true;
@@ -1251,9 +1228,9 @@ function enableEventDrag() {
     durationM = Math.max(timeToMinutes(ev.end) - timeToMinutes(ev.start), 20);
     dropMins = timeToMinutes(ev.start);
     dropColIdx = [...host.querySelectorAll('.day-col')].indexOf(target.parentElement);
-    const pid = e.pointerId;
+    activePid = e.pointerId;
     clearTimer();
-    timer = setTimeout(() => startDrag(pid), 350);
+    timer = setTimeout(() => startDrag(activePid), 350); // 가만히 눌러도 시작(보조)
   };
   const onMove = (e) => {
     if (resizing) {
@@ -1266,11 +1243,12 @@ function enableEventDrag() {
       return;
     }
     if (!dragging) {
-      if (timer) {
+      // 이벤트를 누른 상태에서 조금만 끌면(>5px) 즉시 드래그 시작 — 누르고 바로 끌기 지원(350ms 대기 불필요)
+      if (node && activePid != null) {
         const dx = Math.abs(e.clientX - startX), dy = Math.abs(e.clientY - startY);
-        if (dx > 8 || dy > 8) clearTimer(); // 스크롤/선택 의도 → 롱프레스 취소
+        if (dx > 5 || dy > 5) { clearTimer(); startDrag(activePid); }
       }
-      return;
+      if (!dragging) return; // 아직 시작 전이면 종료, 시작됐으면 아래 이동 로직 진행
     }
     didDrag = true;
     e.preventDefault();
@@ -1330,6 +1308,74 @@ function enableEventDrag() {
   host.addEventListener('pointercancel', onUp);
   // 드래그 직후 뒤따르는 click(=수정 모달)만 무시
   host.addEventListener('click', (e) => { if (Date.now() - lastDragEnd < 350) { e.stopPropagation(); e.preventDefault(); } }, true);
+}
+
+// 월간(전체) 달력: 일정 칩을 마우스로 끌어 다른 날짜 칸으로 이동 (#cal-month-grid에 1회 위임)
+function enableMonthEventDrag() {
+  const grid = $('#cal-month-grid');
+  if (!grid || grid.dataset.mdragBound) return;
+  grid.dataset.mdragBound = '1';
+  let chip = null, dragId = null, dragKind = null, pid = null, sx = 0, sy = 0, dragging = false, ghost = null, lastEnd = 0;
+  const clearTargets = () => grid.querySelectorAll('.cal-cell.drop-target').forEach((c) => c.classList.remove('drop-target'));
+  const cleanup = () => {
+    if (ghost) { ghost.remove(); ghost = null; }
+    clearTargets();
+    document.body.classList.remove('reordering');
+    chip = null; dragId = null; dragKind = null; pid = null; dragging = false;
+  };
+  grid.addEventListener('pointerdown', (e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    const c = e.target.closest('.cal-chip'); if (!c || !c.dataset.id || !c.dataset.kind) return; // 일정·투두·작업 칩
+    chip = c; dragId = c.dataset.id; dragKind = c.dataset.kind; pid = e.pointerId; sx = e.clientX; sy = e.clientY; dragging = false;
+  });
+  grid.addEventListener('pointermove', (e) => {
+    if (!chip) return;
+    if (!dragging) {
+      if (Math.abs(e.clientX - sx) <= 5 && Math.abs(e.clientY - sy) <= 5) return;
+      dragging = true;
+      document.body.classList.add('reordering');
+      ghost = chip.cloneNode(true);
+      ghost.className = 'cal-chip cal-chip-ghost';
+      ghost.style.width = chip.offsetWidth + 'px';
+      document.body.appendChild(ghost);
+      try { grid.setPointerCapture(pid); } catch (_) {}
+    }
+    e.preventDefault();
+    ghost.style.left = (e.clientX + 10) + 'px';
+    ghost.style.top = (e.clientY + 8) + 'px';
+    const under = document.elementFromPoint(e.clientX, e.clientY);
+    const cell = under && under.closest ? under.closest('.cal-cell') : null;
+    clearTargets();
+    if (cell && cell.dataset.ymd) cell.classList.add('drop-target');
+  });
+  const up = (e) => {
+    if (dragging && dragId) {
+      const under = document.elementFromPoint(e.clientX, e.clientY);
+      const cell = under && under.closest ? under.closest('.cal-cell') : null;
+      const ymd2 = cell && cell.dataset.ymd;
+      if (ymd2) {
+        let changed = false;
+        if (dragKind === 'event') {
+          const ev = events.find((x) => x.id === dragId);
+          if (ev && ev.date !== ymd2) { ev.date = ymd2; ev.updatedAt = new Date().toISOString(); disarmPastEventReminder(ev); changed = true; }
+        } else if (dragKind === 'todo') {
+          const t = todos.find((x) => x.id === dragId);
+          if (t && t.date !== ymd2) { t.date = ymd2; changed = true; }
+        } else if (dragKind === 'work') {
+          const w = works.find((x) => x.id === dragId);
+          if (w && w.due !== ymd2) { w.due = ymd2; changed = true; }
+        }
+        if (changed) scheduleSave();
+      }
+      lastEnd = Date.now();
+      cleanup(); render(); return;
+    }
+    cleanup();
+  };
+  grid.addEventListener('pointerup', up);
+  grid.addEventListener('pointercancel', () => cleanup());
+  // 드래그 직후 뒤따르는 click(=상세 패널) 억제
+  grid.addEventListener('click', (e) => { if (Date.now() - lastEnd < 350) { e.stopPropagation(); e.preventDefault(); } }, true);
 }
 
 // ---- 토스트 / 네비게이션 ----
@@ -1730,25 +1776,6 @@ function applyTitle(str) {
   try { localStorage.setItem('appTitle', t); } catch (_) {}
 }
 function loadTitle() { try { return localStorage.getItem('appTitle') || '하다'; } catch (_) { return '하다'; } }
-
-// ---- 미니 달력 ----
-function renderMiniCal() {
-  const grid = $('#mini-grid'); if (!grid) return;
-  setDowHeader($('#mini-dow'), prefs.weekStart);
-  const y = miniMonth.getFullYear(), m = miniMonth.getMonth();
-  $('#mini-label').textContent = `${y}년 ${m + 1}월`;
-  grid.innerHTML = '';
-  const today = ymd(new Date());
-  const weekSet = new Set(weekDates(weekStart).map(ymd));
-  for (const c of monthGrid(y, m)) {
-    const cellYmd = `${c.y}-${String(c.m + 1).padStart(2, '0')}-${String(c.d).padStart(2, '0')}`;
-    const b = document.createElement('button');
-    b.className = 'mini-day' + (c.inMonth ? '' : ' out') + (cellYmd === today ? ' today' : '') + (cellYmd === selectedDay ? ' selected' : '') + (weekSet.has(cellYmd) ? ' in-week' : '');
-    b.textContent = c.d;
-    b.addEventListener('click', () => { selectedDay = cellYmd; weekStart = startOfWeek(new Date(c.y, c.m, c.d)); render(); });
-    grid.appendChild(b);
-  }
-}
 
 // ---- 할일 ----
 // 날짜 없는 옛 할일에 date를 채움(생성일 기준, 없으면 오늘)
@@ -2324,29 +2351,29 @@ function renderWorks() {
     if (it.client) { const c = document.createElement('span'); c.className = 'dl-client'; c.textContent = it.client; sub.appendChild(c); }
     if (it.platform) { const p = document.createElement('span'); p.className = 'dl-chip'; p.textContent = it.platform; sub.appendChild(p); }
     if (it.type) { const t = document.createElement('span'); t.className = 'dl-chip'; t.textContent = it.type; sub.appendChild(t); }
-    // 진행도 (슬림)
+    // 진행도 = 게이지 바 하나(드래그 가능, 채움이 곧 진행도). 상태는 값으로 자동 결정.
     const prog = document.createElement('div'); prog.className = 'dl-progress';
-    const bar = document.createElement('div'); bar.className = 'dl-bar';
-    const fill = document.createElement('div'); fill.className = 'dl-bar-fill';
     const pct = Math.max(0, Math.min(100, Number(it.progress) || 0));
-    fill.style.width = pct + '%';
-    bar.appendChild(fill);
-    const range = document.createElement('input'); range.type = 'range'; range.min = '0'; range.max = '100'; range.step = '5'; range.value = String(pct);
-    const pctLabel = document.createElement('span'); pctLabel.className = 'dl-pct'; pctLabel.textContent = pct + '%';
     const stForPct = (v) => (v >= 100 ? '완료' : v <= 0 ? '대기' : '진행중');
-    // 진행도 = 슬라이더 하나로 통합. 상태는 슬라이더 값으로 자동 결정되어 상태점(dot)·상태 라벨로 표시.
+    const fillColFor = (st) => st === '완료' ? 'var(--success)' : st === '진행중' ? 'var(--accent)' : 'var(--text-mute)';
+    const range = document.createElement('input');
+    range.type = 'range'; range.min = '0'; range.max = '100'; range.step = '5'; range.value = String(pct);
+    range.className = 'dl-range';
+    const applyGauge = (v, st) => { range.style.setProperty('--p', v + '%'); range.style.setProperty('--fillcol', fillColFor(st)); };
+    applyGauge(pct, stForPct(pct));
+    const pctLabel = document.createElement('span'); pctLabel.className = 'dl-pct'; pctLabel.textContent = pct + '%';
     const statLabel = document.createElement('span'); statLabel.className = 'dl-stat'; statLabel.textContent = stForPct(pct);
     const setDot = (st) => { dot.className = 'dl-sdot st-' + (st === '완료' ? 'done' : st === '진행중' ? 'prog' : 'wait'); dot.title = st; statLabel.textContent = st; };
     let rangeRaf = null;
-    range.addEventListener('input', () => { // 드래그 중: 진행률 미리보기(저장 X). rAF로 묶어 레이아웃 스래싱 방지
+    range.addEventListener('input', () => { // 드래그 중: 게이지 채움·%·상태 미리보기(저장 X). rAF로 레이아웃 스래싱 방지
       if (rangeRaf) cancelAnimationFrame(rangeRaf);
       rangeRaf = requestAnimationFrame(() => {
-        const v = Number(range.value); fill.style.width = v + '%'; pctLabel.textContent = v + '%';
-        setDot(stForPct(v));
+        const v = Number(range.value); const st = stForPct(v);
+        applyGauge(v, st); pctLabel.textContent = v + '%'; setDot(st);
       });
     });
     range.addEventListener('change', () => { commitWork(it, stForPct(Number(range.value)), Number(range.value)); }); // 놓으면 상태 자동 + 저장/재렌더
-    prog.append(bar, range, statLabel, pctLabel);
+    prog.append(range, statLabel, pctLabel);
     body.append(titleRow, sub, prog);
     // 제목/정보줄 클릭 → 편집 모달 (진행률 슬라이더 영역은 제외)
     body.addEventListener('click', (e) => { if (e.target.closest('.dl-progress')) return; openWorkModal(it.id); });
@@ -3439,7 +3466,8 @@ function bindUI() {
   enableReorder($('#deadline-list'), '.deadline-row', (ids) => { works = reorderByIds(works, ids); prefs.manual.works = true; scheduleSave(); renderWorks(); });
   enableReorder($('#todo-list'), '.mini-item', (ids) => { todos = reorderByIds(todos, ids); scheduleSave(); renderTodos(); });
   enableReorder($('#recurring-list'), '.mini-item', (ids) => { recurring = reorderByIds(recurring, ids); scheduleSave(); renderRecurring(); });
-  enableEventDrag(); // 일정 블록 꾹 눌러 드래그로 시간/요일 이동
+  enableEventDrag(); // 주간: 일정 블록 끌어서 시간/요일 이동
+  enableMonthEventDrag(); // 월간: 일정 칩 끌어서 다른 날짜로 이동
   // 우클릭 → 삭제 (모든 사용자 목록). works/events는 부수효과 있는 전용 삭제 함수 경유.
   enableContextDelete($('#todo-list'), '.mini-item', (id) => { todos = todos.filter((x) => x.id !== id); scheduleSave(); renderTodos(); });
   enableContextDelete($('#recurring-list'), '.mini-item', (id) => { recurring = recurring.filter((x) => x.id !== id); scheduleSave(); renderRecurring(); });
@@ -3448,8 +3476,31 @@ function bindUI() {
   enableContextDelete($('#deadline-list'), '.deadline-row', (id) => deleteWork(id));
   enableContextDelete($('#notes-grid'), '.note-card', (id) => { notes = notes.filter((x) => x.id !== id); scheduleSave(); renderNotes(); });
   enableContextDelete($('#yt-list'), '.yt-row', (id) => { playlist = playlist.filter((x) => x.id !== id); if (ytCurrent === id) ytStop(); scheduleSave(); renderYouTube(); });
-  // 주간 뷰 일정 우클릭 → 편집/옮기기/삭제 메뉴 (위임 바인딩)
+  // 주간 뷰 일정 우클릭 → 편집/삭제 메뉴 (위임 바인딩)
   enableEventContextMenu($('#day-cols'), '.event');
+  // 달력 빈 곳 우클릭 → '새 일정 추가' (이벤트 위는 각자 핸들러가 처리)
+  const dc = $('#day-cols');
+  if (dc && !dc.dataset.emptyCtxBound) {
+    dc.dataset.emptyCtxBound = '1';
+    dc.addEventListener('contextmenu', (e) => {
+      if (e.target.closest('.event')) return; // 이벤트는 enableEventContextMenu가 처리
+      const col = e.target.closest('.day-col'); if (!col || !col.dataset.date) return;
+      e.preventDefault();
+      const d = col.dataset.date;
+      showCtxMenu(e.clientX, e.clientY, [{ label: '새 일정 추가', onClick: () => openModal(null, { date: d }) }]);
+    });
+  }
+  const mg = $('#cal-month-grid');
+  if (mg && !mg.dataset.emptyCtxBound) {
+    mg.dataset.emptyCtxBound = '1';
+    mg.addEventListener('contextmenu', (e) => {
+      // 이벤트 칩은 자체 핸들러가 stopPropagation → 여기 안 옴. 빈칸/숫자/투두·작업 칩만 처리.
+      const cell = e.target.closest('.cal-cell'); if (!cell || !cell.dataset.ymd) return;
+      e.preventDefault();
+      const d = cell.dataset.ymd;
+      showCtxMenu(e.clientX, e.clientY, [{ label: '새 일정 추가', onClick: () => openModal(null, { date: d }) }]);
+    });
+  }
   // "자동 정렬" 복귀 버튼
   const autoBtn = (sel, key, render) => { const b = $(sel); if (b) b.addEventListener('click', () => { prefs.manual[key] = false; scheduleSave(); render(); }); };
   autoBtn('#ledger-auto', 'ledger', renderLedger);
