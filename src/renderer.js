@@ -320,6 +320,17 @@ function formatWon(n) {
   const sign = v < 0 ? '-' : '';
   return `${sign}₩${Math.abs(v).toLocaleString('ko-KR')}`;
 }
+// 큰 금액을 짧게(억/조) — 도넛 가운데처럼 좁은 칸에서 숫자가 잘리지 않게. 1억 미만은 그대로.
+function formatWonShort(n) {
+  const v = Math.round(Number(n) || 0);
+  const a = Math.abs(v);
+  if (a < 1e8) return formatWon(v); // 1억 미만은 전체 표기(칸에 들어감)
+  const sign = v < 0 ? '-' : '';
+  const [u, label] = a >= 1e12 ? [1e12, '조'] : [1e8, '억'];
+  const val = a / u;
+  const str = val >= 100 ? Math.round(val).toLocaleString('ko-KR') : (Math.round(val * 10) / 10).toLocaleString('ko-KR');
+  return `${sign}₩${str}${label}`;
+}
 function monthKey(ymd) { return String(ymd || '').slice(0, 7); } // "2026-07"
 function sumLedger(items, ym) {
   let income = 0, expense = 0;
@@ -515,6 +526,15 @@ function deleteEvent(id) {
   scheduleSave();
   render();
 }
+// 일정 복사: 같은 날짜에 똑같은 일정 하나 더 생성(새 id)
+function duplicateEvent(id) {
+  const ev = events.find((e) => e.id === id); if (!ev) return;
+  const now = new Date().toISOString();
+  events.push({ ...ev, id: crypto.randomUUID(), createdAt: now, updatedAt: now });
+  scheduleSave();
+  render();
+  toast('일정을 복사했어요.');
+}
 
 // ---- 필터 ----
 function allCategories() {
@@ -558,6 +578,7 @@ function migrateRecurringToEvents() {
 
 // ---- 렌더 ----
 function render() {
+  if (currentView !== 'calendar') return; // 달력이 안 보이면 전체 재빌드 생략(성능) — 탭 전환 시 showView가 다시 render함
   renderCatFilters();
   renderCatDatalist();
   document.querySelectorAll('#cal-mode .seg-btn').forEach((b) => b.classList.toggle('on', b.dataset.mode === calMode));
@@ -678,7 +699,7 @@ function renderDays() {
       node.style.setProperty('--ev-fg', fg);
       if (ev.confirmed) node.classList.add('confirmed');
       if (height < 44) node.classList.add('compact');
-      node.querySelector('.event-title').textContent = ((ev.repeat && ev.repeat !== 'none') ? '🔁 ' : '') + ev.title;
+      node.querySelector('.event-title').textContent = ev.title;
       node.querySelector('.event-time').textContent = `${fmt12(ev.start)} - ${fmt12(ev.end)}`;
       node.dataset.id = ev.id;
       node.addEventListener('click', (e) => { e.stopPropagation(); showEventDetail(ev.id); });
@@ -732,7 +753,7 @@ function renderMonth() {
       const [bg, fg] = categoryColor(ev.category);
       const chip = document.createElement('div'); chip.className = 'cal-chip';
       chip.style.background = bg; chip.style.color = fg;
-      chip.textContent = ((ev.repeat && ev.repeat !== 'none') ? '🔁 ' : '') + ev.title;
+      chip.textContent = ev.title;
       chip.title = `${fmt12(ev.start)} ${ev.title}`;
       chip.dataset.id = ev.id; chip.dataset.kind = 'event';
       chip.addEventListener('click', (e) => { e.stopPropagation(); showEventDetail(ev.id); });
@@ -1109,7 +1130,9 @@ function enableContextDelete(container, itemSel, onDelete) {
 function showEventCtxMenu(id, x, y) {
   const ev = events.find((e) => e.id === id); if (!ev) return;
   showCtxMenu(x, y, [
+    { label: '일정 추가', onClick: () => openModal(null, { date: ev.date }) },
     { label: '편집', onClick: () => openModal(id) },
+    { label: '복사', onClick: () => duplicateEvent(id) },
     { label: '삭제', danger: true, onClick: () => deleteEvent(id) },
   ]);
 }
@@ -1796,7 +1819,7 @@ function rolloverTodos() {
   for (const t of snapshot) {
     if (!t.date) { t.date = today; continue; }
     // 미완료 + 지난 날짜 + 아직 복사 안 함 → 오늘로 '복사'(원본은 그 날짜에 미달성으로 남김)
-    if (!t.done && t.date < today && !t.carried) {
+    if (!t.done && (!t.repeat || t.repeat === 'none') && t.date < today && !t.carried) {
       t.carried = true; // 중복 복제 방지 플래그 (원본에 1회만)
       todos.push({
         id: crypto.randomUUID(),
@@ -1833,30 +1856,37 @@ function todoDayLabel(dayStr) {
   const rel = diff === 0 ? '오늘' : diff === 1 ? '내일' : diff === -1 ? '어제' : '';
   return rel ? `${rel} · ${base}` : base;
 }
+// 반복 투두 지원: 그 날짜에 뜨는지(eventRepeatsOn 재사용) + 날짜별 완료(doneDates)
+function todoShowsOn(t, day) { return eventRepeatsOn(t, day); }
+function todoIsDone(t, day) { return (t.repeat && t.repeat !== 'none') ? !!(t.doneDates && t.doneDates[day]) : !!t.done; }
+function setTodoDone(t, day, val) {
+  if (t.repeat && t.repeat !== 'none') { if (!t.doneDates) t.doneDates = {}; if (val) t.doneDates[day] = true; else delete t.doneDates[day]; }
+  else { t.done = val; }
+}
 // 선택한 날의 투두 개수(미완료/전체)를 상단 카운트에 반영 (목록 재빌드 없이 갱신용)
 function updateTodoCount() {
-  const today = ymd(new Date());
-  const dayTodos = todos.filter((t) => (t.date || today) === selectedDay);
-  const active = dayTodos.filter((t) => !t.done).length;
+  const dayTodos = todos.filter((t) => todoShowsOn(t, selectedDay));
+  const active = dayTodos.filter((t) => !todoIsDone(t, selectedDay)).length;
   const cnt = $('#todo-count'); if (cnt) cnt.textContent = dayTodos.length ? `${active}/${dayTodos.length}` : '';
 }
 function renderTodos() {
   const list = $('#todo-list'); if (!list) return;
   list.innerHTML = '';
   const today = ymd(new Date());
-  const dayTodos = todos.filter((t) => (t.date || today) === selectedDay);
-  dayTodos.sort((a, b) => (a.done === b.done) ? 0 : (a.done ? 1 : -1)); // 완료 항목은 목록 아래로(안정정렬)
+  const dayTodos = todos.filter((t) => todoShowsOn(t, selectedDay));
+  dayTodos.sort((a, b) => { const da = todoIsDone(a, selectedDay), db = todoIsDone(b, selectedDay); return da === db ? 0 : (da ? 1 : -1); }); // 완료 항목은 아래로(안정정렬)
   updateTodoCount();
   const lbl = $('#todo-day-label'); if (lbl) lbl.textContent = todoDayLabel(selectedDay);
   const tbtn = $('#todo-today'); if (tbtn) tbtn.hidden = (selectedDay === today);
   for (const t of dayTodos) {
+    const done = todoIsDone(t, selectedDay);
     const li = document.createElement('li');
-    li.className = 'mini-item' + (t.done ? ' done' : '');
+    li.className = 'mini-item' + (done ? ' done' : '');
     li.dataset.id = t.id; // 꾹 눌러 순서 변경용
-    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = t.done;
+    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = done;
     // 체크 토글은 전체 목록 재빌드 대신 해당 항목·카운트·달성도만 갱신 → 즉각 반응(순서는 유지)
     cb.addEventListener('change', () => {
-      t.done = cb.checked;
+      setTodoDone(t, selectedDay, cb.checked);
       li.classList.toggle('done', cb.checked);
       scheduleSave(); updateTodoCount(); renderAchievement();
     });
@@ -1864,7 +1894,9 @@ function renderTodos() {
     sp.addEventListener('click', () => openTodoModal(t.id)); // 클릭 → 수정/날짜이동 모달
     const del = document.createElement('button'); del.className = 'mini-del'; del.textContent = '×';
     del.addEventListener('click', () => { todos = todos.filter((x) => x.id !== t.id); scheduleSave(); renderTodos(); });
-    li.append(cb, sp, del); list.appendChild(li);
+    li.append(cb, sp);
+    if (t.repeat && t.repeat !== 'none') { const rb = document.createElement('em'); rb.className = 'todo-rep-badge'; rb.textContent = (RULE_LABEL[t.repeat] || '반복'); li.appendChild(rb); }
+    li.appendChild(del); list.appendChild(li);
   }
   renderAchievement(); // 선택한 달 기준 달성도 섹션
   renderSidebarStats();
@@ -2150,11 +2182,14 @@ function renderLedgerStats(ym) {
   pushArc(s.income, GREEN); pushArc(s.expense, RED);
   const segs = stops.length ? stops.join(', ') : 'var(--surface-2) 0deg 360deg';
   const balCls = s.balance >= 0 ? 'pos' : 'neg';
-  // 범례 그룹: 수입/지출 총액·흐름% + 하위 카테고리(이름·금액)
-  const group = (label, total, cats, dotCol, cls) => {
+  // 흐름 비율: 반올림 때문에 101/99가 되지 않도록 둘 다 있을 땐 한쪽을 100-다른쪽으로
+  const incPct = flow > 0 ? Math.round((s.income / flow) * 100) : 0;
+  const expPct = (s.income > 0 && s.expense > 0) ? (100 - incPct) : (flow > 0 ? Math.round((s.expense / flow) * 100) : 0);
+  // 범례 그룹: 수입/지출 총액·흐름% + 하위 카테고리. 카테고리가 '기타' 하나뿐이면 총액과 똑같으니 생략(중복 표시 방지).
+  const group = (label, total, cats, dotCol, cls, pct) => {
     if (total <= 0) return '';
-    const pct = flow > 0 ? Math.round((total / flow) * 100) : 0;
-    const catRows = cats.map((c) =>
+    const showCats = (cats.length === 1 && cats[0].category === '기타') ? [] : cats;
+    const catRows = showCats.map((c) =>
       `<div class="lstat-cat"><span class="lstat-cat-name">${textToHtml(c.category)}</span>`
       + `<span class="lstat-cat-amt">${formatWon(c.total)}</span></div>`).join('');
     return `<div class="lstat-group ${cls}">`
@@ -2165,10 +2200,10 @@ function renderLedgerStats(ym) {
   };
   box.innerHTML = `<div class="lstat-head"><span>이 달 분석</span></div>`
     + `<div class="lstat-body">`
-    + `<div class="lstat-donut" style="background:conic-gradient(${segs})"><div class="lstat-hole"><span>잔액</span><strong class="${balCls}">${formatWon(s.balance)}</strong></div></div>`
+    + `<div class="lstat-donut" style="background:conic-gradient(${segs})"><div class="lstat-hole"><span>잔액</span><strong class="${balCls}" title="${formatWon(s.balance)}">${formatWonShort(s.balance)}</strong></div></div>`
     + `<div class="lstat-rows">`
-    + group('수입', s.income, sumByCategory(ledger, ym, 'income'), GREEN, 'income')
-    + group('지출', s.expense, sumByCategory(ledger, ym, 'expense'), RED, 'expense')
+    + group('수입', s.income, sumByCategory(ledger, ym, 'income'), GREEN, 'income', incPct)
+    + group('지출', s.expense, sumByCategory(ledger, ym, 'expense'), RED, 'expense', expPct)
     + `</div></div>`;
 }
 function renderLedger() {
@@ -2554,6 +2589,11 @@ function renderNotes() {
       notes = notes.filter((x) => x.id !== nt.id); scheduleSave(); renderNotes();
     });
 
+    const titleEl = document.createElement('div'); titleEl.className = 'note-card-title';
+    const titleTxt = (nt.title || '').trim();
+    if (titleTxt) titleEl.textContent = titleTxt;
+    else { titleEl.classList.add('empty'); titleEl.textContent = '제목 없음'; }
+
     const preview = document.createElement('div'); preview.className = 'note-card-preview';
     const txt = notePreview(nt);
     if (txt) preview.textContent = txt;
@@ -2562,7 +2602,7 @@ function renderNotes() {
     const date = document.createElement('div'); date.className = 'note-card-date';
     date.textContent = nt.updatedAt ? new Date(nt.updatedAt).toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' }) : '';
 
-    card.append(del, preview, date);
+    card.append(del, titleEl, preview, date);
     card.addEventListener('click', () => openNoteModal(nt.id));
     grid.appendChild(card);
   }
@@ -2579,6 +2619,11 @@ function openNoteModal(id) {
   const modal = $('#note-modal');
   if (!editor || !bar || !modal) return;
   editor.innerHTML = noteHtml(nt);
+  const titleInput = $('#note-modal-title');
+  if (titleInput) {
+    titleInput.value = nt.title || '';
+    titleInput.oninput = () => { nt.title = titleInput.value; nt.updatedAt = new Date().toISOString(); scheduleSave(); };
+  }
   editor.oninput = () => { nt.html = editor.innerHTML; delete nt.text; nt.updatedAt = new Date().toISOString(); scheduleSave(); };
   buildNoteToolbar(bar, editor, nt);
   const del = $('#note-modal-del');
@@ -2596,7 +2641,7 @@ function closeNoteModal() {
   renderNotes();
 }
 function addNote() {
-  const nt = { id: crypto.randomUUID(), html: '', updatedAt: new Date().toISOString() };
+  const nt = { id: crypto.randomUUID(), title: '', html: '', updatedAt: new Date().toISOString() };
   notes.unshift(nt);
   scheduleSave(); renderNotes();
   openNoteModal(nt.id);
@@ -3340,8 +3385,11 @@ function bindUI() {
   $('#todo-form').addEventListener('submit', (e) => {
     e.preventDefault();
     const v = $('#todo-input').value.trim(); if (!v) return;
-    todos.unshift({ id: crypto.randomUUID(), title: v, done: false, date: selectedDay, createdAt: new Date().toISOString() });
-    $('#todo-input').value = ''; scheduleSave(); renderTodos();
+    const repSel = $('#todo-repeat'); const rep = repSel ? repSel.value : 'none';
+    const nt = { id: crypto.randomUUID(), title: v, done: false, date: selectedDay, createdAt: new Date().toISOString(), repeat: rep };
+    if (rep !== 'none') nt.doneDates = {};
+    todos.unshift(nt);
+    $('#todo-input').value = ''; if (repSel) repSel.value = 'none'; scheduleSave(); renderTodos();
   });
   // 할일 '오늘' 버튼: 오늘로 복귀
   const todoToday = $('#todo-today');
@@ -3383,7 +3431,9 @@ function bindUI() {
   // 작업 필터: 월 선택 / 전체·주간 토글
   $('#deadline-month').addEventListener('change', () => { deadlineMonth = $('#deadline-month').value; workFilter = 'month'; prefs.workFilter = 'month'; scheduleSave(); renderWorks(); });
   document.querySelectorAll('#work-filter .seg-btn').forEach((b) => b.addEventListener('click', () => {
-    workFilter = (b.dataset.wf === 'week') ? 'week' : 'all';
+    const wf = b.dataset.wf;
+    workFilter = (wf === 'week' || wf === 'month') ? wf : 'all';
+    if (workFilter === 'month' && !deadlineMonth) { deadlineMonth = monthKey(ymd(new Date())); const me = $('#deadline-month'); if (me) me.value = deadlineMonth; }
     prefs.workFilter = workFilter; scheduleSave(); renderWorks();
   }));
   const whd = $('#work-hide-done');
@@ -3698,31 +3748,29 @@ async function init() {
   bindUI();
   const ld = $('#l-date'); if (ld) ld.value = ymd(new Date()); // 가계부 기본 날짜
 
-  setView('calendar'); // 초기 뷰 색(--view-accent) 적용 + hidden 상태 정합
+  setView('calendar'); // 초기 뷰 색(--view-accent) 적용 + hidden 상태 정합 (스티커도 setView에서 렌더됨)
   render();
-  notifyToday();
 
   // 저장된 음량을 메인 프로세스에 전달 (다음 재생부터 적용)
   if (window.api.youtube && window.api.youtube.setVolume) window.api.youtube.setVolume(prefs.ytVolume);
 
   if (nowTimer) clearInterval(nowTimer);
   nowTimer = setInterval(() => { maybeRollDay(); renderNowLine(); }, 60 * 1000);
-  // 일정·마감 알림 스케줄러 (30초 주기 + 시작 직후 1회 — 꺼져 있던 사이 놓친 알림 처리)
+  // 일정·마감 알림 스케줄러 (30초 주기)
   if (reminderTimer) clearInterval(reminderTimer);
   reminderTimer = setInterval(checkReminders, 30 * 1000);
-  checkReminders();
-
-  renderStickers(); // 초기 뷰(일정) 스티커 표시
 
   // 현재 시각 근처로 스크롤
   const body = $('.cal-body');
   const nowMins = new Date().getHours() * 60 + new Date().getMinutes();
   if (body) body.scrollTop = Math.max(minutesToTop(nowMins) - 120, 0);
 
-  checkUpdateOnStart(); // 시작 시 업데이트 자동 확인(+자동 적용)
-
   // 테마·아이콘·첫 렌더까지 끝남 → main에 알림(이제 창 표시). 구버전 preload면 생략 — 안전망 타임아웃이 표시함
   try { window.api.win && window.api.win.themed && window.api.win.themed(); } catch (_) {}
+
+  // 비핵심 작업(오늘 알림·놓친 알림·업데이트 확인)은 창 표시 후로 미뤄 첫 화면을 더 빨리 띄움
+  const _deferInit = (fn) => (window.requestIdleCallback ? window.requestIdleCallback(fn, { timeout: 800 }) : setTimeout(fn, 0));
+  _deferInit(() => { notifyToday(); checkReminders(); checkUpdateOnStart(); });
 }
 
 // Electron 렌더러에서만 실행

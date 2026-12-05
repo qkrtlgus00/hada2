@@ -653,7 +653,7 @@ body.is-max #tb-max .i-restore { display: block; }
 
 /* ===== 접힌 사이드바 ===== */
 .sidebar.collapsed { width: 66px; }
-.sidebar.collapsed .side-nav li span,
+.sidebar.collapsed .side-nav li span:not(.ico),
 .sidebar.collapsed .nav-label,
 .sidebar.collapsed .account-info,
 .sidebar.collapsed .sb-stat-label,
@@ -809,6 +809,8 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 7px; }
 .alarm-add { flex-wrap: wrap; }
 .alarm-add #alarm-when { flex: 1 1 100%; min-width: 0; background: var(--surface); border: 1px solid var(--border-2); color: var(--text); border-radius: 9px; padding: 6px 10px; font-size: calc(12.5px * var(--fs)); font-family: inherit; }
 .mini-select { background: var(--surface); border: 1px solid var(--border-2); color: var(--text); border-radius: 9px; padding: 7px 8px; font-size: calc(12.5px * var(--fs)); font-family: inherit; }
+.todo-repeat { flex: 0 0 auto; max-width: 110px; }
+.todo-rep-badge { font-style: normal; margin-left: 6px; font-size: calc(10.5px * var(--fs)); color: var(--text-dim); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 1px 6px; vertical-align: middle; }
 .mini-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 /* 투두 목록만 반응형 그리드(메모칸처럼): 창 넓히면 열 증가, 좁히면 1열 */
 #todo-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 6px 10px; align-content: start; }
@@ -892,8 +894,8 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 7px; }
 /* ===== 홈(대시보드) ===== */
 /* 섹션 헤더 (참고의 QUICK ACCESS › ) */
 .section-head { display: flex; align-items: center; gap: 8px; margin: 4px 2px 12px; }
-.section-label { margin: 0; font-size: calc(12px * var(--fs)); font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--text-mute); }
-.section-chevron { color: var(--text-mute); font-size: calc(18px * var(--fs)); line-height: 1; }
+.section-label { margin: 0; font-size: calc(12px * var(--fs)); font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--accent); }
+.section-chevron { color: var(--accent); font-size: calc(18px * var(--fs)); line-height: 1; }
 
 .home-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 14px; }
 .home-card {
@@ -911,7 +913,7 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 7px; }
 }
 .hc-icon .ic-svg { width: 22px; height: 22px; }
 .hc-label { color: var(--text-dim); font-size: calc(12.5px * var(--fs)); margin-top: 12px; }
-.hc-value { font-size: calc(18px * var(--fs)); font-weight: 700; margin-top: 3px; word-break: break-all; }
+.hc-value { font-size: calc(18px * var(--fs)); font-weight: 700; margin-top: 3px; word-break: break-all; color: var(--accent); }
 /* 선택된 카드 = 강조색 채움 (1번 클릭 시, 참고의 파란 활성 카드) */
 .home-card.selected {
   background: linear-gradient(150deg, var(--view-accent), color-mix(in srgb, var(--view-accent) 78%, #000));
@@ -1064,6 +1066,8 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 7px; }
 .note-card:hover { border-color: var(--border-2); box-shadow: var(--shadow-sm); transform: translateY(-1px); }
 .note-card .mini-del { position: absolute; top: 6px; right: 8px; opacity: 0; transition: opacity .12s ease; }
 .note-card:hover .mini-del { opacity: 1; }
+.note-card-title { font-size: calc(14.5px * var(--fs)); font-weight: 700; color: var(--text); line-height: 1.35; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; word-break: break-word; padding-right: 14px; }
+.note-card-title.empty { color: var(--text-mute); font-weight: 600; font-style: italic; }
 .note-card-preview {
   flex: 1; font-size: calc(13.5px * var(--fs)); line-height: 1.5; color: var(--text); overflow: hidden;
   display: -webkit-box; -webkit-line-clamp: 4; -webkit-box-orient: vertical; word-break: break-word;
@@ -1075,6 +1079,9 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 7px; }
 .modal.note-modal { max-width: 640px; width: 92vw; }
 .note-modal .note-toolbar { padding-right: 0; }
 .note-modal .note-editor { min-height: 340px; max-height: 60vh; overflow-y: auto; }
+.note-title-input { width: 100%; box-sizing: border-box; font-family: inherit; font-size: calc(16px * var(--fs)); font-weight: 700; color: var(--text); background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; padding: 9px 12px; margin-bottom: 8px; }
+.note-title-input:focus { outline: none; border-color: var(--accent); }
+.note-title-input::placeholder { color: var(--text-mute); font-weight: 500; }
 
 /* ===== 습관 ===== */
 .habit-list { display: flex; flex-direction: column; gap: 10px; }

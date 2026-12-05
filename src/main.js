@@ -688,7 +688,7 @@ function ytPlayJs(vol, want) {
     "window.__ytvol=" + vol + ";" +
     "window.__ytwant=(" + (want === false ? 'false' : 'true') + ");" +
     // 볼륨 설정 헬퍼: 플레이어 API(mp.setVolume)로 '플레이어 자체 볼륨'을 사용자값으로 → 로드 시 유튜브가 100으로 덮는 것 방지. video.volume도 폴백.
-    "window.__setvol=function(){try{var mp=document.querySelector('#movie_player');if(mp&&mp.setVolume){mp.setVolume(Math.round((window.__ytvol||0)*100));if((window.__ytvol||0)>0&&mp.isMuted&&mp.isMuted()&&mp.unMute){mp.unMute();}}var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){vs[i].volume=window.__ytvol;}}catch(e){}};" +
+    "window.__setvol=function(){try{var tv=(window.__ytvol||0);var mp=document.querySelector('#movie_player');if(mp&&mp.setVolume){var want=Math.round(tv*100);var cur=null;try{cur=mp.getVolume?mp.getVolume():null;}catch(e){}if(cur!==want)mp.setVolume(want);if(tv>0&&mp.isMuted&&mp.isMuted()&&mp.unMute){mp.unMute();}}var vs=document.querySelectorAll('video');for(var i=0;i<vs.length;i++){if(vs[i].volume!==tv)vs[i].volume=tv;}}catch(e){}};" +
     // <video>가 아직 없으면(dom-ready 직후 등) 100ms 간격으로 최대 5초 기다렸다가 생기는 즉시 재생 시작.
     "function boot(){var v=document.querySelector('video');if(!v)return false;" +
       "v.volume=window.__ytvol; if(window.__ytwant!==false){v.play&&v.play();} v.addEventListener('ended',function(){try{v.pause();}catch(e){}});" +
@@ -1384,6 +1384,11 @@ app.whenReady().then(async () => {
   }
   createWindowSafe();
   // 트레이 상주 제거: createTray()를 호출하지 않음 → tray=null → 창을 닫으면 완전 종료.
+
+  // 음악: 광고 없는 오디오 전용 경로(yt-dlp)를 시작 시 백그라운드로 미리 준비.
+  // → 첫 재생 전에 준비돼 있으면 유튜브 페이지(광고·3~4초 로딩) 대신 로컬 오디오로 재생(광고 0, 캐시곡 즉시).
+  // 둘 다 idempotent/비차단이며 ensureYtDlpAsync는 Windows 외/이미 준비됨이면 즉시 return.
+  try { setupYtSession(); ensureYtDlpAsync(); } catch (_) {}
 
   // 설치본(패키지)에서만 electron-updater로 자동 업데이트 (폴더판은 기존 파일 덮어쓰기 방식 유지).
   // require를 isPackaged 안에서 지연 로드 + try — 폴더판엔 electron-updater 모듈이 없어도 안전.

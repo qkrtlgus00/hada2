@@ -177,6 +177,13 @@
         </div>
         <form id="todo-form" class="mini-add" autocomplete="off">
           <input id="todo-input" type="text" maxlength="120" placeholder="할일 추가…" />
+          <select id="todo-repeat" class="mini-select todo-repeat" title="반복">
+            <option value="none">반복 없음</option>
+            <option value="daily">매일</option>
+            <option value="weekday">평일</option>
+            <option value="weekly">매주</option>
+            <option value="monthly">매월</option>
+          </select>
           <button type="submit" class="add-btn">+</button>
         </form>
         <ul class="mini-list" id="todo-list"></ul>
@@ -224,6 +231,7 @@
             <div class="seg-toggle work-filter" id="work-filter">
               <button type="button" class="seg-btn" data-wf="all">전체</button>
               <button type="button" class="seg-btn" data-wf="week">주간</button>
+              <button type="button" class="seg-btn" data-wf="month">월간</button>
             </div>
             <label class="field-check"><input type="checkbox" id="work-hide-done" /><span>완료 숨기기</span></label>
             <button class="soft-btn" id="deadline-auto" title="상태·마감순 자동 정렬">자동 정렬</button>
@@ -506,6 +514,7 @@
         <button class="icon-btn ghost" id="note-modal-close" aria-label="닫기">✕</button>
       </div>
       <div class="modal-body">
+        <input type="text" class="note-title-input" id="note-modal-title" placeholder="제목" maxlength="120" autocomplete="off" />
         <div class="note-toolbar" id="note-modal-bar"></div>
         <div class="note-editor" id="note-modal-editor" contenteditable="true" data-placeholder="메모…"></div>
         <div class="modal-actions">
