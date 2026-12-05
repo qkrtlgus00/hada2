@@ -337,8 +337,8 @@ function sumLedger(items, ym) {
   for (const it of items || []) {
     if (ym && monthKey(it.date) !== ym) continue;
     if (it.type === 'income') income += Number(it.amount) || 0;
-    else if (it.type === 'expense') expense += Number(it.amount) || 0;
-    // 'debt'(빌림)·'repay'(상환)은 수입/지출 집계에서 제외 — 아래 debtTotal로 별도 추적
+    else if (it.type === 'expense' || it.type === 'repay') expense += Number(it.amount) || 0; // 상환(빚 갚은 돈)도 지출로 합산 → 그래프/지출합계에 반영
+    // 'debt'(빌림)=들어온 돈이라 수입/지출 집계에서 제외 — 아래 debtTotal로 '남은 빚' 별도 추적
   }
   return { income, expense, balance: income - expense };
 }
@@ -371,9 +371,11 @@ function sumByCategory(items, ym, type) {
   const want = (type === 'income') ? 'income' : 'expense'; // 인자 없으면 지출 — 기존 호출 호환
   const map = new Map();
   for (const it of items || []) {
-    if (it.type !== want) continue;
+    // 지출 쪽은 expense + repay(상환, 빚 갚은 돈) 포함 / 수입 쪽은 income만
+    const match = (want === 'expense') ? (it.type === 'expense' || it.type === 'repay') : (it.type === 'income');
+    if (!match) continue;
     if (ym && monthKey(it.date) !== ym) continue;
-    const cat = (it.category && it.category.trim()) || '기타';
+    const cat = (it.category && it.category.trim()) || (it.type === 'repay' ? '빚 상환' : '기타');
     map.set(cat, (map.get(cat) || 0) + (Number(it.amount) || 0));
   }
   return [...map.entries()].map(([category, total]) => ({ category, total })).sort((a, b) => b.total - a.total);
@@ -2288,6 +2290,9 @@ function refreshLedgerToggles() {
   if (ft) ft.querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('on', x.dataset.flow === ledgerFlow));
   const nt = $('#lm-nature-toggle');
   if (nt) nt.querySelectorAll('.seg-btn').forEach((x) => x.classList.toggle('on', x.dataset.nature === ledgerNature));
+  // '빚' 버튼 라벨은 흐름에 따라: 들어옴=빌림(돈 빌림) / 나감=상환(빚 갚음) — 저장되는 종류와 일치
+  const debtBtn = nt && nt.querySelector('[data-nature="debt"]');
+  if (debtBtn) debtBtn.textContent = (ledgerFlow === 'in') ? '빌림' : '상환';
 }
 function setLedgerModalType(t) {
   const type = LEDGER_TYPES.includes(t) ? t : 'expense';
