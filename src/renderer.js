@@ -1890,11 +1890,11 @@ function renderTodos() {
   const today = ymd(new Date());
   const dayTodos = todos.filter((t) => todoShowsOn(t, selectedDay));
   dayTodos.sort((a, b) => {
-    const ra = (a.repeat && a.repeat !== 'none') ? 0 : 1, rb = (b.repeat && b.repeat !== 'none') ? 0 : 1;
-    if (ra !== rb) return ra - rb; // 반복 투두를 위로
     const da = todoIsDone(a, selectedDay), db = todoIsDone(b, selectedDay);
-    return da === db ? 0 : (da ? 1 : -1); // 완료 항목은 아래로
-  }); // 반복 먼저 + 완료 아래(안정정렬)
+    if (da !== db) return da ? 1 : -1; // 완료는 전체 하단(공통)
+    const ra = (a.repeat && a.repeat !== 'none') ? 0 : 1, rb = (b.repeat && b.repeat !== 'none') ? 0 : 1;
+    return ra - rb; // 미완료 안에서 반복 먼저
+  }); // 완료 전체 아래 + 미완료는 반복 먼저(안정정렬)
   updateTodoCount();
   const lbl = $('#todo-day-label'); if (lbl) lbl.textContent = todoDayLabel(selectedDay);
   const tbtn = $('#todo-today'); if (tbtn) tbtn.hidden = (selectedDay === today);
@@ -3412,7 +3412,7 @@ function bindUI() {
     const nt = { id: crypto.randomUUID(), title: v, done: false, date: selectedDay, createdAt: new Date().toISOString(), repeat: rep };
     if (rep !== 'none') nt.doneDates = {};
     todos.unshift(nt);
-    $('#todo-input').value = ''; if (repSel) repSel.value = 'none'; scheduleSave(); renderTodos();
+    $('#todo-input').value = ''; scheduleSave(); renderTodos(); // 반복 선택은 유지(연속 추가 편의)
   });
   // 할일 '오늘' 버튼: 오늘로 복귀
   const todoToday = $('#todo-today');

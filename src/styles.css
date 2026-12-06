@@ -894,8 +894,8 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 7px; }
 /* ===== 홈(대시보드) ===== */
 /* 섹션 헤더 (참고의 QUICK ACCESS › ) */
 .section-head { display: flex; align-items: center; gap: 8px; margin: 4px 2px 12px; }
-.section-label { margin: 0; font-size: calc(12px * var(--fs)); font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--accent); }
-.section-chevron { color: var(--accent); font-size: calc(18px * var(--fs)); line-height: 1; }
+.section-label { margin: 0; font-size: calc(12px * var(--fs)); font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--text); }
+.section-chevron { color: var(--text); font-size: calc(18px * var(--fs)); line-height: 1; }
 
 .home-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 14px; }
 .home-card {
@@ -913,7 +913,7 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 7px; }
 }
 .hc-icon .ic-svg { width: 22px; height: 22px; }
 .hc-label { color: var(--text-dim); font-size: calc(12.5px * var(--fs)); margin-top: 12px; }
-.hc-value { font-size: calc(18px * var(--fs)); font-weight: 700; margin-top: 3px; word-break: break-all; color: var(--accent); }
+.hc-value { font-size: calc(18px * var(--fs)); font-weight: 700; margin-top: 3px; word-break: break-all; color: var(--text); }
 /* 선택된 카드 = 강조색 채움 (1번 클릭 시, 참고의 파란 활성 카드) */
 .home-card.selected {
   background: linear-gradient(150deg, var(--view-accent), color-mix(in srgb, var(--view-accent) 78%, #000));
