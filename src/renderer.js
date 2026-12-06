@@ -357,11 +357,24 @@ function monthlyAchievement(todos, ym) {
   let total = 0, done = 0;
   const doneByDay = {};
   const doneItems = [];
+  const [Y, M] = String(ym || '').split('-').map(Number);
+  const daysInMonth = (Y && M) ? new Date(Y, M, 0).getDate() : 0;
   for (const t of todos || []) {
-    const d = t && t.date;
-    if (!d || monthKey(d) !== ym) continue;
-    total++;
-    if (t.done) { done++; doneByDay[d] = (doneByDay[d] || 0) + 1; doneItems.push(t); }
+    if (!t) continue;
+    if (t.repeat && t.repeat !== 'none') {
+      // 반복 투두: 그 달의 '예정일마다' 1건, 완료는 doneDates[그 날짜]
+      for (let day = 1; day <= daysInMonth; day++) {
+        const ds = `${ym}-${String(day).padStart(2, '0')}`;
+        if (!eventRepeatsOn(t, ds)) continue;
+        total++;
+        if (t.doneDates && t.doneDates[ds]) { done++; doneByDay[ds] = (doneByDay[ds] || 0) + 1; doneItems.push({ id: t.id, title: t.title, date: ds, repeat: t.repeat }); }
+      }
+    } else {
+      const d = t.date;
+      if (!d || monthKey(d) !== ym) continue;
+      total++;
+      if (t.done) { done++; doneByDay[d] = (doneByDay[d] || 0) + 1; doneItems.push(t); }
+    }
   }
   const rate = total ? Math.round((done / total) * 100) : 0;
   return { rate, done, total, doneByDay, doneItems };
@@ -1876,7 +1889,12 @@ function renderTodos() {
   list.innerHTML = '';
   const today = ymd(new Date());
   const dayTodos = todos.filter((t) => todoShowsOn(t, selectedDay));
-  dayTodos.sort((a, b) => { const da = todoIsDone(a, selectedDay), db = todoIsDone(b, selectedDay); return da === db ? 0 : (da ? 1 : -1); }); // 완료 항목은 아래로(안정정렬)
+  dayTodos.sort((a, b) => {
+    const ra = (a.repeat && a.repeat !== 'none') ? 0 : 1, rb = (b.repeat && b.repeat !== 'none') ? 0 : 1;
+    if (ra !== rb) return ra - rb; // 반복 투두를 위로
+    const da = todoIsDone(a, selectedDay), db = todoIsDone(b, selectedDay);
+    return da === db ? 0 : (da ? 1 : -1); // 완료 항목은 아래로
+  }); // 반복 먼저 + 완료 아래(안정정렬)
   updateTodoCount();
   const lbl = $('#todo-day-label'); if (lbl) lbl.textContent = todoDayLabel(selectedDay);
   const tbtn = $('#todo-today'); if (tbtn) tbtn.hidden = (selectedDay === today);
