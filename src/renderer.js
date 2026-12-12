@@ -628,10 +628,12 @@ const $ = (s) => (typeof document !== 'undefined' ? document.querySelector(s) : 
 let saveTimer = null;
 let saveRetry = null;
 let saveDirty = false; // 예약/미완료 저장이 있으면 true (종료 시 flush 판단용)
+let dataLoaded = false; // init에서 로드 '성공'해야 true — 그 전/실패 시엔 저장 금지(빈 데이터로 덮어쓰기 방지)
 function snapshot() {
   return { events, todos, recurring, ledger, subscriptions, noteCats, works, notes, habits, alarms, playlist, banner, bannerCfg, stickers, prefs, firedReminders };
 }
 function scheduleSave() {
+  if (!dataLoaded) return; // 로드 완료 전엔 어떤 경로로도 저장 안 함(유실 방지)
   saveDirty = true;
   if (saveTimer) clearTimeout(saveTimer);
   saveTimer = setTimeout(async () => {
@@ -1641,7 +1643,8 @@ function enableFolderDrag(container) {
   };
   const flipReorder = (ref) => {
     if (ref === dragging || dragging.nextSibling === ref) return;
-    const sibs = [...container.querySelectorAll('.note-folder')].filter((el) => el !== dragging);
+    // 폴더가 움직이면 뒤 메모 카드까지 함께 슬라이드(메모 드래그와 동일한 느낌)
+    const sibs = [...container.querySelectorAll('.note-card, .note-folder')].filter((el) => el !== dragging);
     const first = new Map(sibs.map((el) => [el, el.getBoundingClientRect()]));
     container.insertBefore(dragging, ref);
     for (const el of sibs) {
@@ -1654,7 +1657,7 @@ function enableFolderDrag(container) {
       }
     }
   };
-  const clearSmooth = () => { for (const el of container.querySelectorAll('.note-folder')) { el.style.transition = ''; el.style.transform = ''; el.style.willChange = ''; } };
+  const clearSmooth = () => { for (const el of container.querySelectorAll('.note-card, .note-folder')) { el.style.transition = ''; el.style.transform = ''; el.style.willChange = ''; } };
   const startDrag = (item, pid) => {
     dragging = item;
     const r = item.getBoundingClientRect(); grabDX = startX - r.left; grabDY = startY - r.top; item.style.willChange = 'transform';
@@ -1684,17 +1687,26 @@ function enableFolderDrag(container) {
     didDrag = true; e.preventDefault();
     const under = document.elementFromPoint(e.clientX, e.clientY);
     const note = under && under.closest ? under.closest('.note-card') : null;
-    if (note && container.contains(note)) { // 메모 위 → 흡수 대상
-      if (noteTarget !== note) { clearNoteTarget(); noteTarget = note; note.classList.add('note-absorb-drop'); }
+    // 흡수는 '메모 카드 가운데(30~70%)'일 때만 — 그래야 메모 위를 지나도 안 잡히고 자유롭게 이동됨
+    let absorb = null;
+    if (note && container.contains(note)) {
+      const r = note.getBoundingClientRect();
+      const cx = e.clientX - r.left, cy = e.clientY - r.top;
+      if (cx > r.width * 0.3 && cx < r.width * 0.7 && cy > r.height * 0.3 && cy < r.height * 0.7) absorb = note;
+    }
+    if (absorb) {
+      if (noteTarget !== absorb) { clearNoteTarget(); noteTarget = absorb; absorb.classList.add('note-absorb-drop'); }
     } else {
       clearNoteTarget();
-      // 다른 폴더 기준으로 순서 재배치(FLIP 슬라이드)
-      const fol = under && under.closest ? under.closest('.note-folder') : null;
-      if (fol && fol !== dragging && container.contains(fol)) {
-        const r = fol.getBoundingClientRect();
-        const after = (e.clientX - r.left) > r.width / 2;
-        flipReorder(after ? fol.nextSibling : fol);
+      // 폴더/메모 전체 사이에서 커서 위치대로 연속 재배치(메모 사이로도 자리 잡음)
+      const cards = [...container.querySelectorAll('.note-card, .note-folder')].filter((c) => c !== dragging);
+      let ref = null; // 기본: 맨 끝
+      for (const c of cards) {
+        const r = c.getBoundingClientRect();
+        const beforeThis = (e.clientY < r.top + r.height / 2 - 0.1) || (e.clientY <= r.bottom && e.clientX < r.left + r.width / 2);
+        if (beforeThis) { ref = c; break; }
       }
+      flipReorder(ref);
     }
     applyFollow(e); // 폴더 카드가 커서를 따라옴
   };
@@ -1709,9 +1721,8 @@ function enableFolderDrag(container) {
       if (noteId && folderId) moveNoteToFolder(noteId, folderId);
       return;
     }
-    const ids = [...container.querySelectorAll('.note-folder')].map((el) => el.dataset.folder).filter(Boolean);
     dragging = null;
-    if (didDrag) { lastEnd = Date.now(); reorderRootFolders(ids); }
+    if (didDrag) { lastEnd = Date.now(); commitRootOrder(container); renderNotes(); } // 폴더·메모 통합 순서로 저장
   };
   container.addEventListener('pointerdown', onDown);
   container.addEventListener('pointermove', onMove);
@@ -3127,6 +3138,119 @@ function shrinkImageDataUrl(dataUrl, maxSide) {
     } catch (_) { resolve(dataUrl); }
   });
 }
+// ---- 메모 이미지 저장소 (IndexedDB) ----
+// 사진을 메모 글(html)에서 빼 별도로 보관 → data.json엔 참조(<img data-img="id">)만 남아 가벼움.
+// 저장소를 못 열면(구형/오류) 전부 null 반환 → 호출부는 기존처럼 인라인 base64로 폴백(기능 유지).
+let _imgDBP = null;
+function imgDB() {
+  if (_imgDBP) return _imgDBP;
+  _imgDBP = new Promise((resolve) => {
+    try {
+      if (typeof indexedDB === 'undefined') return resolve(null);
+      const req = indexedDB.open('hada', 1);
+      req.onupgradeneeded = () => { const db = req.result; if (!db.objectStoreNames.contains('imgs')) db.createObjectStore('imgs', { keyPath: 'id' }); };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch (_) { resolve(null); }
+  });
+  return _imgDBP;
+}
+function imgPut(dataUrl, thumb, forceId) {
+  return imgDB().then((db) => new Promise((resolve) => {
+    if (!db) return resolve(null);
+    try {
+      const id = forceId || crypto.randomUUID();
+      const tx = db.transaction('imgs', 'readwrite');
+      tx.objectStore('imgs').put({ id, dataUrl, thumb: thumb || '' });
+      tx.oncomplete = () => resolve(id);
+      tx.onerror = () => resolve(null);
+      tx.onabort = () => resolve(null);
+    } catch (_) { resolve(null); }
+  }));
+}
+function imgGet(id) {
+  return imgDB().then((db) => new Promise((resolve) => {
+    if (!db || !id) return resolve(null);
+    try {
+      const req = db.transaction('imgs', 'readonly').objectStore('imgs').get(id);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => resolve(null);
+    } catch (_) { resolve(null); }
+  }));
+}
+function imgDel(id) {
+  return imgDB().then((db) => new Promise((resolve) => {
+    if (!db || !id) return resolve(false);
+    try {
+      const tx = db.transaction('imgs', 'readwrite');
+      tx.objectStore('imgs').delete(id);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch (_) { resolve(false); }
+  }));
+}
+// 읽은 레코드 캐시(세션 내) — 같은 사진을 매번 idb서 다시 안 읽게
+const imgRecCache = new Map();
+async function resolveImg(id, kind) {
+  if (!id) return '';
+  let rec = imgRecCache.get(id);
+  if (rec === undefined) { rec = await imgGet(id); imgRecCache.set(id, rec); }
+  if (!rec) return '';
+  return (kind === 'thumb' && rec.thumb) ? rec.thumb : rec.dataUrl;
+}
+// 사진 1장을 저장소에 넣고 참조 id 반환(썸네일 400px 동반). 실패 시 null → 인라인 폴백.
+async function storeNoteImage(fullDataUrl) {
+  if (!fullDataUrl) return null;
+  const full = await shrinkImageDataUrl(fullDataUrl, 1400);
+  let thumb = '';
+  try { thumb = await shrinkImageDataUrl(full, 400); } catch (_) { thumb = ''; }
+  if (thumb === full) thumb = ''; // 이미 작으면 thumb 생략(full 사용)
+  const id = await imgPut(full, thumb);
+  if (!id) return null;
+  imgRecCache.set(id, { id, dataUrl: full, thumb });
+  return id;
+}
+// 저장용 직렬화: 에디터 html에서 참조이미지(data-img)의 표시용 src를 제거(참조만 남김).
+function serializeNoteEditor(editorEl) {
+  try {
+    const clone = editorEl.cloneNode(true);
+    clone.querySelectorAll('img[data-img]').forEach((im) => im.removeAttribute('src'));
+    return clone.innerHTML;
+  } catch (_) { return editorEl.innerHTML; }
+}
+// 에디터에 들어온 참조이미지(data-img, src 없음)에 저장소서 꺼낸 src를 채워 보이게.
+async function hydrateNoteImages(editorEl) {
+  const imgs = editorEl.querySelectorAll('img[data-img]:not([src])');
+  for (const im of imgs) {
+    const url = await resolveImg(im.getAttribute('data-img'), 'full');
+    if (url) im.src = url;
+  }
+}
+// 기존 메모 속 인라인 base64 이미지를 저장소로 이전(1회성). 저장 성공분만 참조로 치환(유실 0).
+// 반환: 하나라도 바뀌었으면 true. 저장소 못 열면 아무것도 안 함(인라인 유지).
+async function migrateNoteImages() {
+  if (!(await imgDB())) return false;
+  let changed = false;
+  for (const nt of notes) {
+    const html = (typeof nt.html === 'string') ? nt.html : '';
+    if (!/<img[^>]+src=["']data:image/i.test(html)) continue; // 인라인 base64 있는 메모만
+    const tpl = document.createElement('div'); tpl.innerHTML = html;
+    let noteChanged = false;
+    for (const im of tpl.querySelectorAll('img')) {
+      if (im.hasAttribute('data-img')) continue; // 이미 참조
+      const src = im.getAttribute('src') || '';
+      if (!/^data:image/i.test(src)) continue;
+      const id = await storeNoteImage(src);
+      if (!id) continue; // 저장 실패 → 인라인 그대로 둠(유실 방지)
+      const rec = await imgGet(id); // 읽기 재확인
+      if (!rec) continue;
+      im.setAttribute('data-img', id); im.removeAttribute('src');
+      noteChanged = true;
+    }
+    if (noteChanged) { nt.html = tpl.innerHTML; changed = true; }
+  }
+  return changed;
+}
 // 메모 서식 툴바를 barEl에 구성 (editorEl 대상, nt에 저장)
 // 색 문자열(#hex / rgb() / rgba())에서 'r,g,b' 삼원색만 뽑음. 투명/없음이면 null.
 function rgbTriplet(str) {
@@ -3160,7 +3284,7 @@ function selectionBgTriplet(editorEl) {
 }
 function buildNoteToolbar(barEl, editorEl, nt) {
   barEl.innerHTML = '';
-  const save = () => { nt.html = editorEl.innerHTML; delete nt.text; nt.updatedAt = new Date().toISOString(); scheduleSave(); };
+  const save = () => { nt.html = serializeNoteEditor(editorEl); delete nt.text; nt.updatedAt = new Date().toISOString(); scheduleSave(); };
   const runCmd = (cmd, arg) => {
     editorEl.focus();
     try { document.execCommand('styleWithCSS', false, true); } catch (_) {}
@@ -3207,20 +3331,36 @@ function buildNoteToolbar(barEl, editorEl, nt) {
     if (!(window.api.image && window.api.image.pick)) { toast('업데이트가 필요해요(이미지).'); return; }
     let r; try { r = await window.api.image.pick(); } catch (_) { return; }
     if (!r || !r.ok) { if (r && r.error && r.error !== 'CANCELED') toast('이미지 오류: ' + r.error); return; }
-    const url = await shrinkImageDataUrl(r.dataUrl, 1400);
+    // 사진을 저장소에 넣고 참조(data-img)만 글에 삽입 → data.json 가벼움. 실패 시 인라인 폴백.
+    const id = await storeNoteImage(r.dataUrl);
     editorEl.focus();
-    try { document.execCommand('insertHTML', false, `<img src="${url}" alt="메모 이미지">`); }
-    catch (_) { editorEl.innerHTML += `<img src="${url}" alt="메모 이미지">`; }
+    let html;
+    if (id) { const url = await resolveImg(id, 'full'); html = `<img data-img="${id}" src="${url}" alt="메모 이미지">`; }
+    else { const url = await shrinkImageDataUrl(r.dataUrl, 1400); html = `<img src="${url}" alt="메모 이미지">`; }
+    try { document.execCommand('insertHTML', false, html); }
+    catch (_) { editorEl.innerHTML += html; }
     save();
   });
   barEl.appendChild(imgBtn);
 }
 const NOTE_CAT_PALETTE = ['#ffd6a5', '#caffbf', '#a0c4ff', '#ffc6ff', '#fdffb6', '#9bf6ff', '#ffadad', '#bdb2ff'];
-// 메모 본문 HTML에서 첫 이미지(사진/움짤) src 추출 — 카드 미리보기용
-function firstNoteImage(nt) {
-  const m = /<img[^>]+src=["']([^"']+)["']/i.exec(noteHtml(nt));
-  return m ? m[1] : '';
+// 메모 미리보기 메타(첫 이미지 + 본문 스니펫) — id+updatedAt로 캐시해 매 렌더 재계산 방지(목록 가벼움)
+const noteMetaCache = new Map();
+function noteMeta(nt) {
+  const key = nt.id + '|' + (nt.updatedAt || '');
+  let m = noteMetaCache.get(key);
+  if (m) return m;
+  const html = noteHtml(nt);
+  let img = null;
+  const ref = /<img[^>]*\bdata-img=["']([^"']+)["']/i.exec(html); // 참조(저장소) 우선
+  if (ref) img = { kind: 'ref', id: ref[1] };
+  else { const sm = /<img[^>]+src=["']([^"']+)["']/i.exec(html); if (sm) img = { kind: 'src', src: sm[1] }; } // 인라인 폴백
+  m = { preview: stripHtml(html) || '', img };
+  noteMetaCache.set(key, m);
+  return m;
 }
+// 첫 이미지 참조 여부 — 카드 미리보기용(참조면 kind 'ref', 인라인이면 'src', 없으면 null)
+function firstNoteImage(nt) { return noteMeta(nt).img; }
 function makeNoteCard(nt) {
   const card = document.createElement('div'); card.className = 'note-card';
   card.dataset.id = nt.id;
@@ -3236,12 +3376,14 @@ function makeNoteCard(nt) {
     if (folderModalId) renderFolderModal();
   });
   card.appendChild(del);
-  // 사진/움짤 있으면 카드 위쪽 절반에 썸네일(안 눌러도 보임)
-  const imgSrc = firstNoteImage(nt);
-  if (imgSrc) {
+  const meta = noteMeta(nt);
+  // 사진/움짤 있으면 카드 위쪽 절반에 썸네일(안 눌러도 보임) — 참조면 작은 썸네일 로드(메모리↓)
+  if (meta.img) {
     card.classList.add('has-img');
     const thumb = document.createElement('div'); thumb.className = 'note-card-thumb';
-    const im = document.createElement('img'); im.src = imgSrc; im.alt = ''; im.loading = 'lazy';
+    const im = document.createElement('img'); im.alt = ''; im.loading = 'lazy';
+    if (meta.img.kind === 'ref') { resolveImg(meta.img.id, 'thumb').then((u) => { if (u) im.src = u; }); }
+    else im.src = meta.img.src;
     thumb.appendChild(im); card.appendChild(thumb);
   }
   const body = document.createElement('div'); body.className = 'note-card-body';
@@ -3250,9 +3392,9 @@ function makeNoteCard(nt) {
   if (titleTxt) titleEl.textContent = titleTxt;
   else { titleEl.classList.add('empty'); titleEl.textContent = '제목 없음'; }
   const preview = document.createElement('div'); preview.className = 'note-card-preview';
-  const txt = notePreview(nt);
+  const txt = meta.preview;
   if (txt) preview.textContent = txt;
-  else { preview.classList.add('empty'); preview.textContent = imgSrc ? '' : '빈 메모'; }
+  else { preview.classList.add('empty'); preview.textContent = meta.img ? '' : '빈 메모'; }
   const date = document.createElement('div'); date.className = 'note-card-date';
   date.textContent = nt.updatedAt ? new Date(nt.updatedAt).toLocaleString('ko-KR', { dateStyle: 'medium', timeStyle: 'short' }) : '';
   body.append(titleEl, preview, date);
@@ -3315,9 +3457,36 @@ function reorderRootFolders(newIds) {
   noteCats = [...roots, ...others];
   scheduleSave(); renderNotes();
 }
+// ── 루트(메모+폴더) 통합 순서(ord) ──
+function rootItems() {
+  return [...noteCats.filter((c) => !c.parentId), ...notes.filter((n) => !n.catId)];
+}
+// ord 없는 루트 항목이 있으면 현재 보이는 순서(폴더먼저→메모)대로 0,1,2… 일괄 부여(기존 모습 유지)
+function normalizeRootOrder() {
+  const items = rootItems();
+  if (!items.length) return false;
+  if (items.every((x) => typeof x.ord === 'number')) return false;
+  items.forEach((x, i) => { x.ord = i; });
+  return true;
+}
+function minRootOrd() { const o = rootItems().map((x) => (typeof x.ord === 'number' ? x.ord : 0)); return o.length ? Math.min(...o) : 0; }
+function maxRootOrd() { const o = rootItems().map((x) => (typeof x.ord === 'number' ? x.ord : 0)); return o.length ? Math.max(...o) : 0; }
+// grid의 카드 DOM 순서대로 각 폴더/메모에 ord 재부여
+function commitRootOrder(grid) {
+  if (!grid) return;
+  let i = 0;
+  for (const el of grid.querySelectorAll('.note-folder, .note-card')) {
+    if (el.classList.contains('note-folder')) {
+      const c = noteCats.find((x) => x.id === el.dataset.folder); if (c) c.ord = i++;
+    } else {
+      const n = notes.find((x) => x.id === el.dataset.id); if (n) n.ord = i++;
+    }
+  }
+  scheduleSave();
+}
 // 루트에 새 폴더
 function addFolder() {
-  const c = { id: crypto.randomUUID(), name: '새 폴더', color: NOTE_CAT_PALETTE[noteCats.length % NOTE_CAT_PALETTE.length], parentId: null };
+  const c = { id: crypto.randomUUID(), name: '새 폴더', color: NOTE_CAT_PALETTE[noteCats.length % NOTE_CAT_PALETTE.length], parentId: null, ord: maxRootOrd() + 1 };
   noteCats.push(c); scheduleSave(); renderNotes();
   toast('폴더를 만들었어요. 더블클릭해서 열고, 메모를 끌어다 넣으세요.');
 }
@@ -3326,8 +3495,18 @@ function renderNotes() {
   const grid = $('#notes-grid'); if (!grid) return;
   grid.innerHTML = '';
   if (!notes.length && !noteCats.length) { grid.innerHTML = '<div class="empty-hint">메모가 없어요. "+ 새 메모"로 시작하세요.</div>'; filterCurrentRows(); return; }
-  for (const c of noteCats.filter((c) => !c.parentId)) grid.appendChild(makeFolderCard(c));
-  for (const nt of notes.filter((n) => !n.catId)) grid.appendChild(makeNoteCard(nt));
+  // 루트 폴더+메모를 통합 순서(ord)로 섞어 렌더 → 폴더를 메모 사이로 옮겨도 그 자리에 남음
+  const items = [
+    ...noteCats.filter((c) => !c.parentId).map((c) => ({ kind: 'folder', obj: c })),
+    ...notes.filter((n) => !n.catId).map((n) => ({ kind: 'note', obj: n })),
+  ];
+  items.forEach((it, i) => { it._i = i; }); // 안정 정렬용(ord 같으면 원래 순서=폴더먼저)
+  items.sort((a, b) => {
+    const ao = (typeof a.obj.ord === 'number') ? a.obj.ord : a._i;
+    const bo = (typeof b.obj.ord === 'number') ? b.obj.ord : b._i;
+    return ao - bo || a._i - b._i;
+  });
+  for (const it of items) grid.appendChild(it.kind === 'folder' ? makeFolderCard(it.obj) : makeNoteCard(it.obj));
   filterCurrentRows();
 }
 
@@ -3358,6 +3537,12 @@ function renderFolderModal() {
     // 파스텔 프리셋 — 헤더 아래에 삽입. 클릭 즉시 폴더 색 적용 + 재렌더(줄은 attachPresets 가드로 1회만 삽입)
     const fhead = modal ? modal.querySelector('.folder-modal-head') : null;
     attachPresets(colEl, (c) => { colEl.value = c; cat.color = c; if (modal) modal.style.setProperty('--note-cat', c); scheduleSave(); renderFolderModal(); renderNotes(); }, fhead);
+    // 폴더 창에 들어오면 프리셋은 숨김 — 색 스와치를 눌러(포커스) 조정할 때만 보이게
+    const presetRow = modal ? modal.querySelector('.preset-swatches') : null;
+    if (presetRow) {
+      presetRow.classList.add('preset-collapsed');
+      colEl.onfocus = () => presetRow.classList.remove('preset-collapsed');
+    }
   }
   if (modal && cat.color) modal.style.setProperty('--note-cat', cat.color);
   // 상위로 버튼: 상위 폴더 있으면 그리로, 없으면 닫기(루트로)
@@ -3442,12 +3627,13 @@ function openNoteModal(id) {
   const modal = $('#note-modal');
   if (!editor || !bar || !modal) return;
   editor.innerHTML = noteHtml(nt);
+  hydrateNoteImages(editor); // 참조(data-img) 이미지에 저장소서 꺼낸 src 채워 보이게
   const titleInput = $('#note-modal-title');
   if (titleInput) {
     titleInput.value = nt.title || '';
     titleInput.oninput = () => { nt.title = titleInput.value; nt.updatedAt = new Date().toISOString(); scheduleSave(); };
   }
-  editor.oninput = () => { nt.html = editor.innerHTML; delete nt.text; nt.updatedAt = new Date().toISOString(); scheduleSave(); };
+  editor.oninput = () => { nt.html = serializeNoteEditor(editor); delete nt.text; nt.updatedAt = new Date().toISOString(); scheduleSave(); };
   buildNoteToolbar(bar, editor, nt);
   const del = $('#note-modal-del');
   if (del) del.onclick = () => {
@@ -3468,7 +3654,7 @@ function closeNoteModal() {
   if (folderModalId) { const fm = $('#folder-modal'); if (fm) fm.hidden = false; renderFolderModal(); }
 }
 function addNote() {
-  const nt = { id: crypto.randomUUID(), title: '', html: '', updatedAt: new Date().toISOString() };
+  const nt = { id: crypto.randomUUID(), title: '', html: '', updatedAt: new Date().toISOString(), ord: minRootOrd() - 1 };
   notes.unshift(nt);
   scheduleSave(); renderNotes();
   openNoteModal(nt.id);
@@ -3942,6 +4128,10 @@ function renderStickers() {
 async function exportData() {
   if (!(window.api.data && window.api.data.export)) { toast('업데이트가 필요해요(백업 기능).'); return; }
   const payload = { events, todos, recurring, ledger, subscriptions, noteCats, works, notes, habits, alarms, playlist, banner, bannerCfg, stickers, prefs, firedReminders };
+  // 사진은 저장소(IndexedDB)에 따로 있으므로 백업 파일엔 쓰인 id만 모아 번들(백업 1파일로 온전)
+  const ids = new Set();
+  for (const nt of notes) { const h = (typeof nt.html === 'string') ? nt.html : ''; const re = /<img[^>]*\bdata-img=["']([^"']+)["']/gi; let m; while ((m = re.exec(h))) ids.add(m[1]); }
+  if (ids.size) { const bundle = {}; for (const id of ids) { const rec = await imgGet(id); if (rec) bundle[id] = { dataUrl: rec.dataUrl, thumb: rec.thumb || '' }; } payload.noteImages = bundle; }
   const r = await window.api.data.export(payload);
   if (r && r.ok) toast('데이터를 저장했어요.');
   else if (r && r.error && r.error !== 'CANCELED') toast('내보내기 실패: ' + r.error);
@@ -3959,6 +4149,13 @@ async function importData() {
   migrateRecurringToEvents(); // 반복 목록 → 반복 일정 1회 이전
   works = loadWorks(d); // 신형 works 또는 구형 deadlines+commissions 자동 병합
   notes = arr('notes'); habits = arr('habits'); alarms = arr('alarms');
+  normalizeRootOrder(); // 메모 루트 통합 순서(ord) 부여
+  // 백업 번들 속 사진을 저장소로 복원(id 유지) + 인라인 base64 남아있으면 이전
+  if (d.noteImages && typeof d.noteImages === 'object') {
+    imgRecCache.clear();
+    for (const id of Object.keys(d.noteImages)) { const r2 = d.noteImages[id]; if (r2 && r2.dataUrl) await imgPut(r2.dataUrl, r2.thumb || '', id); }
+  }
+  try { await migrateNoteImages(); } catch (_) {}
   playlist = arr('playlist');
   banner = typeof d.banner === 'string' ? d.banner : '';
   bannerCfg = (d.bannerCfg && typeof d.bannerCfg === 'object') ? { height: 180, zoom: 100, posX: 50, posY: 50, ...d.bannerCfg } : { height: 180, zoom: 100, posX: 50, posY: 50 };
@@ -3998,7 +4195,7 @@ async function importData() {
 function bindUI() {
   // 종료·새로고침 직전, 예약된 저장이 남아 있으면 동기적으로 flush (마지막 변경 유실 방지)
   window.addEventListener('beforeunload', () => {
-    if (saveDirty && window.api.saveSync) { try { window.api.saveSync(snapshot()); saveDirty = false; } catch (_) {} }
+    if (dataLoaded && saveDirty && window.api.saveSync) { try { window.api.saveSync(snapshot()); saveDirty = false; } catch (_) {} }
   });
   const form = $('#event-form');
   form.addEventListener('submit', (e) => {
@@ -4374,7 +4571,7 @@ function bindUI() {
 
   // 꾹 눌러 드래그로 순서 바꾸기
   enableReorder($('#yt-list'), '.yt-row', (ids) => { playlist = reorderByIds(playlist, ids); scheduleSave(); renderYouTube(); }, '.yt-drag');
-  enableReorder($('#notes-grid'), '.note-card', (ids) => { notes = reorderByIds(notes, ids); scheduleSave(); renderNotes(); }, null, { cls: 'note-drop-onto', onDropOnItem: groupNotesByDrop, folderSel: '.note-folder', onDropOnFolder: moveNoteToFolder, smooth: true });
+  enableReorder($('#notes-grid'), '.note-card', () => { commitRootOrder($('#notes-grid')); renderNotes(); }, null, { cls: 'note-drop-onto', onDropOnItem: groupNotesByDrop, folderSel: '.note-folder', onDropOnFolder: moveNoteToFolder, smooth: true });
   enableFolderDrag($('#notes-grid')); // 폴더 꾹 눌러 순서 이동 + 메모 위에 놓으면 그 메모를 폴더로
   // 폴더 창 안에서도 드래그: 묶어서 하위폴더 / 하위폴더로 이동 / '← 상위·닫기'로 밖으로 빼기
   enableReorder($('#folder-grid'), '.note-card', (ids) => { notes = reorderByIds(notes, ids); scheduleSave(); }, null, { cls: 'note-drop-onto', onDropOnItem: groupNotesInFolder, folderSel: '.note-folder', onDropOnFolder: moveNoteToFolderInModal, ejectSel: '#folder-back', ejectSelfSel: '#folder-modal', onEject: ejectNoteFromFolder, smooth: true });
@@ -4538,6 +4735,7 @@ async function init() {
   let data = {};
   try {
     data = await window.api.load();
+    dataLoaded = true; // 로드 성공 → 이제부터 저장 허용(마이그레이션 저장 포함). 실패(throw) 시엔 아래 catch로 가 false 유지
     events = migrate(data);
     const arr = (k) => (data && Array.isArray(data[k])) ? data[k] : [];
     todos = arr('todos');
@@ -4551,6 +4749,9 @@ async function init() {
     noteCats = arr('noteCats');           // 메모 분류
     works = loadWorks(data); // 신형 works 또는 구형 deadlines+commissions 자동 병합
     notes = arr('notes');
+    if (normalizeRootOrder()) scheduleSave(); // 메모 루트 폴더+메모 통합 순서(ord) 1회 부여
+    // 기존 메모 속 인라인 사진 → 저장소로 1회 이전(성공분만, 비동기) → data.json 가벼워짐
+    migrateNoteImages().then((ch) => { if (ch) { scheduleSave(); renderNotes(); } }).catch(() => {});
     habits = arr('habits');
     alarms = arr('alarms');
     playlist = arr('playlist');

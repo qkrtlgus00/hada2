@@ -358,7 +358,7 @@ body.is-max #tb-max .i-restore { display: block; }
   width: 38px; height: 38px;
   border-radius: 11px;
   border: 1px solid var(--border-2);
-  background: var(--surface);
+  background: var(--surface-2);          /* 시안10: 연한 배경으로 또렷 */
   color: var(--text);
   cursor: pointer;
   font-size: calc(15px * var(--fs));
@@ -366,7 +366,7 @@ body.is-max #tb-max .i-restore { display: block; }
   display: grid; place-items: center;
   transition: background .12s, transform .1s;
 }
-.icon-btn:hover { background: var(--surface-2); }
+.icon-btn:hover { background: var(--border); }
 .icon-btn.ghost { border-color: transparent; background: transparent; }
 .icon-btn .dot {
   position: absolute; top: 8px; right: 9px;
@@ -396,11 +396,11 @@ body.is-max #tb-max .i-restore { display: block; }
 .wk-nav:hover { background: var(--surface-2); color: var(--text); }
 /* 전체(월) / 이번주(주간) 토글 */
 .cal-mode { margin-right: 6px; }
-.cal-mode .seg-btn { padding: 6px 13px; font-size: calc(13px * var(--fs)); font-weight: 600; }
-.cal-mode .seg-btn.on { background: var(--accent); color: var(--accent-text); font-weight: 700; }
-/* 작업 관리: 전체/주간 토글 (cal-mode와 동일 크기·강조) */
-.work-filter .seg-btn { padding: 6px 13px; font-size: calc(13px * var(--fs)); font-weight: 600; }
-.work-filter .seg-btn.on { background: var(--accent); color: var(--accent-text); font-weight: 700; }
+/* 시안10: 일반 토글(달력 전체/주간·작업 전체/주간/월)은 프레임 없는 '밑줄 탭' */
+.seg-toggle.cal-mode, .seg-toggle.work-filter { border: none; }
+.cal-mode .seg-btn, .work-filter .seg-btn { padding: 6px 13px; font-size: calc(13px * var(--fs)); font-weight: 700; background: transparent; color: var(--text-mute); }
+.cal-mode .seg-btn + .seg-btn, .work-filter .seg-btn + .seg-btn { border-left: none; }
+.cal-mode .seg-btn.on, .work-filter .seg-btn.on { background: transparent; color: var(--accent); font-weight: 800; border-radius: 0; box-shadow: inset 0 -2.5px 0 var(--accent); }
 
 .header-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .cat-filters { display: flex; gap: 4px; flex-wrap: wrap; }
@@ -411,24 +411,27 @@ body.is-max #tb-max .i-restore { display: block; }
   border-radius: 999px;
   padding: 7px 14px;
   font-size: calc(13px * var(--fs));
+  font-weight: 700;                      /* 시안10: 굵은 글자 */
   cursor: pointer;
   transition: background .12s, color .12s;
   white-space: nowrap;
 }
 .pill:hover { background: var(--surface-2); color: var(--text); }
-.pill.active { background: var(--accent); color: var(--accent-text); font-weight: 600; }
+/* 시안10: 선택 필터는 채움 대신 강조색 밑줄 */
+.pill.active { background: transparent; color: var(--accent); font-weight: 800; border-radius: 0; box-shadow: inset 0 -2.5px 0 var(--accent); }
 
 .soft-btn {
   border: 1px solid var(--border-2);
-  background: var(--surface);
+  background: var(--surface-2);          /* 시안10: 연한 배경으로 또렷 */
   color: var(--text);
   border-radius: 11px;
   padding: 8px 14px;
   font-size: calc(13px * var(--fs));
+  font-weight: 700;                      /* 시안10: 굵은 글자(가독성) */
   cursor: pointer;
 }
-.soft-btn:hover { background: var(--surface-2); }
-.soft-btn.danger { color: var(--danger); border-color: transparent; }
+.soft-btn:hover { background: var(--border); }
+.soft-btn.danger { color: var(--danger); border-color: var(--border-2); }
 
 .add-btn {
   border: none;
@@ -437,7 +440,7 @@ body.is-max #tb-max .i-restore { display: block; }
   border-radius: 11px;
   padding: 9px 16px;
   font-size: calc(13px * var(--fs));
-  font-weight: 600;
+  font-weight: 700;                      /* 시안10: 굵게 */
   cursor: pointer;
 }
 .add-btn:hover { opacity: .9; }
@@ -1157,6 +1160,7 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 7px; }
 .catcolor-head:first-child { margin-top: 2px; }
 /* 파스텔 색 프리셋 (모든 색 피커 공통) */
 .preset-swatches { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.preset-swatches.preset-collapsed { display: none; }
 #catcolor-list .preset-swatches { flex-basis: 100%; }
 .preset-sw { width: 18px; height: 18px; padding: 0; border-radius: 50%; border: 1px solid var(--border-2); cursor: pointer; box-shadow: 0 1px 2px rgba(0,0,0,.12); transition: transform .08s; }
 .preset-sw:hover { transform: scale(1.18); }

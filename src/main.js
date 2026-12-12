@@ -408,6 +408,38 @@ function createTray() {
  * data.json 을 읽어 저장된 객체(예: { events: [...] })를 그대로 반환.
  * 파일이 없거나 손상됐으면 빈 객체를 돌려준다. (형식 변환은 렌더러가 처리)
  */
+let _bakDone = false;
+// 핵심 배열 항목 수 합 — '빈 저장' 판정용
+function coreCount(obj) {
+  if (!obj || typeof obj !== 'object') return 0;
+  let n = 0;
+  for (const k of ['events', 'todos', 'ledger', 'notes', 'works', 'subscriptions', 'noteCats']) {
+    if (Array.isArray(obj[k])) n += obj[k].length;
+  }
+  return n;
+}
+// 관용 복구: 끝에 찌꺼기가 붙어 JSON.parse가 실패할 때, 루트 {부터 짝 맞는 첫 }까지 잘라 복구.
+// (중괄호/문자열 이스케이프 상태 추적 — 문자열 안의 { } 는 무시) 성공하면 그 객체 반환, 아니면 null.
+function recoverJson(s) {
+  if (typeof s !== 'string') return null;
+  const i = s.indexOf('{');
+  if (i < 0) return null;
+  let depth = 0, inStr = false, esc = false;
+  for (let p = i; p < s.length; p++) {
+    const c = s[p];
+    if (inStr) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') inStr = false; }
+    else { if (c === '"') inStr = true; else if (c === '{') depth++; else if (c === '}') { depth--; if (depth === 0) { try { return JSON.parse(s.slice(i, p + 1)); } catch (_) { return null; } } } }
+  }
+  return null;
+}
+// 디스크의 현재 data.json이 '내용 있음'(또는 파싱 불가=내용 불명)인지 → 빈 저장이 이걸 덮으면 안 됨
+function diskHasContent() {
+  try {
+    const raw = fs.readFileSync(DATA_FILE, 'utf-8');
+    try { return coreCount(JSON.parse(raw)) > 0; }
+    catch (_) { return raw.trim().length > 2; } // 파싱 안 되지만 내용은 있음 → 보호 대상
+  } catch (_) { return false; } // 파일 없음
+}
 async function loadData() {
   try {
     const raw = await fsp.readFile(DATA_FILE, 'utf-8');
@@ -415,17 +447,29 @@ async function loadData() {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return {};
     }
+    // 안전 백업: '내용 있는' 데이터일 때만 .bak 갱신(빈 걸로 좋은 백업 덮지 않음), 실행당 1회
+    if (!_bakDone && coreCount(parsed) > 0) { _bakDone = true; try { await fsp.copyFile(DATA_FILE, `${DATA_FILE}.bak`); } catch (_) {} }
     return parsed;
   } catch (err) {
     if (err.code === 'ENOENT') {
       return {};
     }
-    // 손상된 파일: 덮어쓰지 않도록 백업 후 빈 객체 반환
+    // 손상된 파일: 원본은 '그대로 두고' 사본만 .corrupt로 남김(rename=삭제 금지).
+    // → 원본이 사라지지 않아, 빈 저장이 새 파일을 만드는 유실을 saveData 가드가 막음.
     try {
-      await fsp.rename(DATA_FILE, `${DATA_FILE}.corrupt-${Date.now()}`);
+      await fsp.copyFile(DATA_FILE, `${DATA_FILE}.corrupt-${Date.now()}`);
     } catch (_) {
       /* 백업 실패는 무시 */
     }
+    // 자동 복구 시도: 끝에 찌꺼기가 붙은 손상이면 유효 부분만 잘라 살림(사용자 개입 없이 치유).
+    try {
+      const raw = await fsp.readFile(DATA_FILE, 'utf-8');
+      const rec = recoverJson(raw);
+      if (rec && !Array.isArray(rec) && coreCount(rec) > 0) {
+        console.warn('[data] 손상 자동 복구 — 유효 부분으로 로드(다음 저장 때 정리됨)');
+        return rec; // 다음 정상 저장 시 saveData가 깨끗한 compact로 덮어써 치유
+      }
+    } catch (_) { /* 복구 실패 → 아래 빈 반환(원본은 보존됨) */ }
     return {};
   }
 }
@@ -433,13 +477,18 @@ async function loadData() {
 /**
  * 원자적 저장: 임시 파일에 쓴 뒤 rename 으로 교체.
  * 쓰는 도중 프로세스가 죽어도 기존 파일이 손상되지 않는다.
+ * 안전장치: 들어온 데이터가 텅 비었는데(coreCount 0) 디스크엔 내용이 있으면 '덮어쓰기 거부'(유실 방지).
  */
 async function saveData(data) {
   const safe = (data && typeof data === 'object' && !Array.isArray(data)) ? data : {};
+  if (coreCount(safe) === 0 && diskHasContent()) {
+    console.warn('[data] 빈 저장 거부 — 기존 data.json 보존');
+    return false;
+  }
   const dir = path.dirname(DATA_FILE);
   await fsp.mkdir(dir, { recursive: true });
   const tmp = `${DATA_FILE}.tmp-${process.pid}`;
-  await fsp.writeFile(tmp, JSON.stringify(safe, null, 2), 'utf-8');
+  await fsp.writeFile(tmp, JSON.stringify(safe), 'utf-8'); // compact(들여쓰기 제거) → 파일·직렬화 축소
   await fsp.rename(tmp, DATA_FILE);
   return true;
 }
@@ -457,6 +506,7 @@ ipcMain.handle('data:save', async (_event, data) => {
 ipcMain.on('data:saveSync', (e, data) => {
   try {
     const safe = (data && typeof data === 'object' && !Array.isArray(data)) ? data : {};
+    if (coreCount(safe) === 0 && diskHasContent()) { e.returnValue = false; return; } // 빈 저장 거부(유실 방지)
     const tmp = `${DATA_FILE}.tmp-sync`;
     fs.writeFileSync(tmp, JSON.stringify(safe), 'utf-8');
     fs.renameSync(tmp, DATA_FILE);
