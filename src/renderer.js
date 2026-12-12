@@ -292,7 +292,26 @@ function migrateWork(w) {
     notes: (r.notes != null ? r.notes : r.memo) || '',
     paid: !!r.paid,
     ledgerId: r.ledgerId || '',
+    // 배치49: 마감별 체크리스트 [{id,text,done}] — 로드/백업 때 보존
+    checklist: Array.isArray(r.checklist)
+      ? r.checklist.filter((c) => c && typeof c === 'object').map((c) => ({ id: c.id || (typeof crypto !== 'undefined' ? crypto.randomUUID() : String(Math.random())), text: String(c.text || ''), done: !!c.done }))
+      : [],
+    clCollapsed: !!r.clCollapsed, // 체크리스트 접힘 상태 유지
   };
+}
+// ---- 작업 진행율 헬퍼 (배치49) ----
+function statusForPct(v) { return v >= 100 ? '완료' : v <= 0 ? '대기' : '진행중'; }
+// 체크리스트 완료 비율(%) — 항목 없으면 null
+function checklistPct(w) {
+  const cl = (w && Array.isArray(w.checklist)) ? w.checklist : [];
+  if (!cl.length) return null;
+  const done = cl.filter((c) => c && c.done).length;
+  return Math.round(done / cl.length * 100);
+}
+// 표시용 단일 진행값 — 체크리스트 있으면 그 비율, 없으면 수동 progress
+function workProgress(w) {
+  const cp = checklistPct(w);
+  return cp != null ? cp : Math.max(0, Math.min(100, Number(w && w.progress) || 0));
 }
 // data(또는 백업)에서 작업 목록을 만든다. 신형 works 우선, 없으면 구형 deadlines+commissions 1회 병합.
 function loadWorks(data) {
@@ -2964,8 +2983,8 @@ function renderWorks() {
     if (it.type) { const t = document.createElement('span'); t.className = 'dl-chip'; t.textContent = it.type; sub.appendChild(t); }
     // 진행도 = 게이지 바 하나(드래그 가능, 채움이 곧 진행도). 상태는 값으로 자동 결정.
     const prog = document.createElement('div'); prog.className = 'dl-progress';
-    const pct = Math.max(0, Math.min(100, Number(it.progress) || 0));
-    const stForPct = (v) => (v >= 100 ? '완료' : v <= 0 ? '대기' : '진행중');
+    const pct = workProgress(it); // 체크리스트 있으면 그 비율, 없으면 수동 progress
+    const stForPct = statusForPct;
     const fillColFor = (st) => st === '완료' ? 'var(--success)' : st === '진행중' ? 'var(--accent)' : 'var(--text-mute)';
     const range = document.createElement('input');
     range.type = 'range'; range.min = '0'; range.max = '100'; range.step = '5'; range.value = String(pct);
@@ -2985,6 +3004,29 @@ function renderWorks() {
     });
     range.addEventListener('change', () => { commitWork(it, stForPct(Number(range.value)), Number(range.value)); }); // 놓으면 상태 자동 + 저장/재렌더
     prog.append(range, statLabel, pctLabel);
+    // 배치49: 체크리스트가 있으면 슬라이더 아래에 체크 항목 — 체크하면 진행율 자동 반영(슬라이더도 따라감)
+    if (Array.isArray(it.checklist) && it.checklist.length) {
+      const cl = document.createElement('div'); cl.className = 'dl-checklist';
+      const doneN = it.checklist.filter((c) => c && c.done).length;
+      const collapsed = !!it.clCollapsed; // 기본 펼침, 접으면 저장됨
+      // 제목 줄 = 접기/펼치기 토글(화살표 + 진행 수)
+      const head = document.createElement('button'); head.type = 'button'; head.className = 'dl-cl-head' + (collapsed ? ' collapsed' : '');
+      const arrow = document.createElement('span'); arrow.className = 'dl-cl-arrow'; arrow.textContent = collapsed ? '▸' : '▾';
+      const htx = document.createElement('span'); htx.textContent = `체크리스트 ${doneN}/${it.checklist.length}`;
+      head.append(arrow, htx);
+      head.addEventListener('click', () => { it.clCollapsed = !collapsed; scheduleSave(); renderWorks(); });
+      cl.appendChild(head);
+      const itemsWrap = document.createElement('div'); itemsWrap.className = 'dl-cl-items'; if (collapsed) itemsWrap.hidden = true;
+      for (const item of it.checklist) {
+        const lab = document.createElement('label'); lab.className = 'dl-check' + (item.done ? ' done' : '');
+        const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!item.done;
+        cb.addEventListener('change', () => { item.done = cb.checked; const v = checklistPct(it); commitWork(it, statusForPct(v), v); });
+        const tx = document.createElement('span'); tx.className = 'dl-check-tx'; tx.textContent = item.text || '';
+        lab.append(cb, tx); itemsWrap.appendChild(lab);
+      }
+      cl.appendChild(itemsWrap);
+      prog.appendChild(cl);
+    }
     body.append(titleRow, sub, prog);
     // 제목/정보줄 클릭 → 편집 모달 (진행률 슬라이더 영역은 제외)
     body.addEventListener('click', (e) => { if (e.target.closest('.dl-progress')) return; openWorkModal(it.id); });
@@ -3038,6 +3080,22 @@ function commitWork(it, status, progress) {
 
 // ---- 작업 항목 편집 모달 (메모 포함 전체 필드) ----
 let editingWorkId = null;
+let editingChecklist = []; // 작업 모달에서 편집 중인 체크리스트(저장 전 임시)
+// 모달 체크리스트 편집 UI 그리기
+function renderWorkChecklistEditor() {
+  const box = $('#w-checklist'); if (!box) return;
+  box.innerHTML = '';
+  editingChecklist.forEach((item, i) => {
+    const row = document.createElement('div'); row.className = 'wck-row';
+    const cb = document.createElement('input'); cb.type = 'checkbox'; cb.checked = !!item.done;
+    cb.addEventListener('change', () => { item.done = cb.checked; });
+    const tx = document.createElement('input'); tx.type = 'text'; tx.className = 'wck-text'; tx.value = item.text || ''; tx.placeholder = '항목 내용';
+    tx.addEventListener('input', () => { item.text = tx.value; });
+    const del = document.createElement('button'); del.type = 'button'; del.className = 'mini-del'; del.textContent = '×';
+    del.addEventListener('click', () => { editingChecklist.splice(i, 1); renderWorkChecklistEditor(); });
+    row.append(cb, tx, del); box.appendChild(row);
+  });
+}
 function openWorkModal(id) {
   const w = id ? works.find((x) => x.id === id) : null;
   editingWorkId = w ? w.id : null;
@@ -3053,6 +3111,8 @@ function openWorkModal(id) {
   $('#w-status').value = (w && WORK_STATUS.includes(w.status)) ? w.status : '대기';
   $('#w-due').value = w ? (w.due || '') : ymd(new Date()); // 신규 기본 마감 = 오늘
   $('#w-notes').value = w ? (w.notes || '') : '';
+  editingChecklist = (w && Array.isArray(w.checklist)) ? w.checklist.map((c) => ({ id: c.id, text: c.text || '', done: !!c.done })) : [];
+  renderWorkChecklistEditor();
   $('#work-modal').hidden = false;
   setTimeout(() => $('#w-title').focus(), 30);
 }
@@ -3072,12 +3132,16 @@ function saveWorkModal() {
     amount: Number($('#w-amount').value) || 0,
     notes: $('#w-notes').value.trim(),
   });
-  // 진행률·상태 통합: 상태에 맞춰 진행률 자동(완료100/대기0/진행중은 중간값 보정)
-  if (status === '완료') w.progress = 100;
+  // 체크리스트 저장(빈 항목 제외)
+  w.checklist = editingChecklist.filter((c) => (c.text || '').trim()).map((c) => ({ id: c.id || crypto.randomUUID(), text: c.text.trim(), done: !!c.done }));
+  // 진행률·상태: 체크리스트 있으면 그 비율로 자동(방금 편집함), 없으면 상태값에 맞춰 보정
+  const cp = checklistPct(w);
+  if (cp != null) { w.progress = cp; w.status = statusForPct(cp); w.done = cp >= 100; }
+  else if (status === '완료') w.progress = 100;
   else if (status === '대기') w.progress = 0;
   else if (!(Number(w.progress) > 0 && Number(w.progress) < 100)) w.progress = 50;
   disarmPastWorkReminders(w); // 과거 마감으로 바꾼 알림은 다시 안 울리게
-  setWorkPaid(w, status === '완료'); // 완료 = 가계부 수입 자동 기록(해제 시 회수) + 저장/렌더
+  setWorkPaid(w, w.status === '완료'); // 완료 = 가계부 수입 자동 기록(해제 시 회수) + 저장/렌더
   closeWorkModal();
 }
 // 작업 삭제 — 입금 연동으로 만들어진 가계부 수입도 함께 회수(유령 수입 방지)
@@ -4262,6 +4326,7 @@ function bindUI() {
   const wc = $('#work-close'); if (wc) wc.addEventListener('click', closeWorkModal);
   const wcn = $('#work-cancel'); if (wcn) wcn.addEventListener('click', closeWorkModal);
   const wd = $('#work-del'); if (wd) wd.addEventListener('click', deleteWorkModal);
+  const wca = $('#w-check-add'); if (wca) wca.addEventListener('click', () => { editingChecklist.push({ id: crypto.randomUUID(), text: '', done: false }); renderWorkChecklistEditor(); const rows = document.querySelectorAll('#w-checklist .wck-row .wck-text'); if (rows.length) rows[rows.length - 1].focus(); });
   const wa = $('#work-add'); if (wa) wa.addEventListener('click', () => openWorkModal(null)); // + 작업 추가 → 모달 신규 모드
   const wm = $('#work-modal'); if (wm) wm.addEventListener('click', (e) => { if (e.target === wm) closeWorkModal(); });
 
