@@ -485,6 +485,24 @@ function migrateLedgerTypes() {
   }
   return changed;
 }
+// 깨진 이미지 데이터URL 복구 — 접두사가 'data:'가 아니라 'dataata:' 등으로 망가진 경우 'data:'로 되돌림.
+// (이미지 base64 주소만 대상: 멱등, http/기타 URL·빈값·비문자열은 그대로)
+function fixDataUrl(s) {
+  return (typeof s === 'string') ? s.replace(/^[a-z0-9.+-]*:(image\/[a-z0-9.+-]+;base64,)/i, 'data:$1') : s;
+}
+// 배너·스티커·메모 속 깨진 이미지 주소를 로드 시 한 번 복구. 변경 있으면 true.
+function sanitizeMedia() {
+  let changed = false;
+  if (typeof banner === 'string') { const f = fixDataUrl(banner); if (f !== banner) { banner = f; changed = true; } }
+  for (const s of stickers || []) { if (s && typeof s.src === 'string') { const f = fixDataUrl(s.src); if (f !== s.src) { s.src = f; changed = true; } } }
+  for (const nt of notes || []) {
+    if (nt && typeof nt.html === 'string' && /<img\b[^>]*?\bsrc=["'][a-z0-9.+-]*:image\//i.test(nt.html)) {
+      const h = nt.html.replace(/(<img\b[^>]*?\bsrc=["'])([a-z0-9.+-]*:image\/[a-z0-9.+-]+;base64,)/ig, (m, p, u) => p + u.replace(/^[a-z0-9.+-]*:/, 'data:'));
+      if (h !== nt.html) { nt.html = h; changed = true; }
+    }
+  }
+  return changed;
+}
 function sumLedger(items, ym) {
   let income = 0, expense = 0, saving = 0, savingOut = 0;
   for (const it of items || []) {
@@ -551,7 +569,8 @@ function ddayLabel(n) {
 }
 // 그날 달력에 곁들일 투두·작업 (순수) — 투두는 date(없으면 today), 작업은 due 기준
 function calSideItems(todos, works, dateStr, today) {
-  const td = (Array.isArray(todos) ? todos : []).filter((t) => t && (t.date || today) === dateStr);
+  // 반복 투두는 예정일마다, 날짜 없는 비반복은 오늘에 표시(목록 뷰 todoShowsOn과 동일 규칙)
+  const td = (Array.isArray(todos) ? todos : []).filter((t) => t && (todoShowsOn(t, dateStr) || (!t.date && dateStr === today && (!t.repeat || t.repeat === 'none'))));
   const wk = (Array.isArray(works) ? works : []).filter((w) => w && w.due === dateStr);
   return { todos: td, works: wk };
 }
@@ -1049,7 +1068,7 @@ function renderMonth() {
     }
     for (const t of ctd) {
       if (shown >= CAP) break;
-      const chip = document.createElement('div'); chip.className = 'cal-chip cal-chip-todo' + (t.done ? ' done' : '');
+      const chip = document.createElement('div'); chip.className = 'cal-chip cal-chip-todo' + (todoIsDone(t, cellYmd) ? ' done' : '');
       chip.textContent = '✓ ' + (t.title || '');
       chip.title = '할 일 · ' + (t.title || '');
       chip.style.background = todoChipColor(); chip.style.color = idealText(todoChipColor()); // 투두 색(색 관리에서 변경)
@@ -1097,7 +1116,7 @@ function renderWeekAllDay() {
     const { todos: td, works: wk } = calSideItems(todos, works, dateStr, today);
     for (const t of td) {
       any = true;
-      const chip = document.createElement('div'); chip.className = 'allday-chip allday-todo' + (t.done ? ' done' : '');
+      const chip = document.createElement('div'); chip.className = 'allday-chip allday-todo' + (todoIsDone(t, dateStr) ? ' done' : '');
       chip.textContent = '✓ ' + (t.title || ''); chip.title = '할 일 · ' + (t.title || '');
       chip.style.background = todoChipColor(); chip.style.color = idealText(todoChipColor()); // 투두 색
       chip.addEventListener('click', () => { selectedDay = dateStr; activateNavByTarget('todos'); });
@@ -3406,6 +3425,40 @@ function buildNoteToolbar(barEl, editorEl, nt) {
     save();
   });
   barEl.appendChild(imgBtn);
+  // 링크: 적어둔 URL을 클릭 가능한 링크로 (클릭 시 브라우저로 열림)
+  const linkBtn = document.createElement('button'); linkBtn.type = 'button'; linkBtn.className = 'nt-btn nt-link'; linkBtn.title = '적어둔 http 주소를 링크로 만들기 (클릭하면 브라우저로 열려요)'; linkBtn.textContent = '링크';
+  linkBtn.addEventListener('mousedown', (e) => e.preventDefault());
+  linkBtn.addEventListener('click', () => { editorEl.focus(); if (linkifyEditor(editorEl)) save(); else toast('http(s):// 로 시작하는 주소를 적은 뒤 눌러주세요.'); });
+  barEl.appendChild(linkBtn);
+}
+// 메모 글 속 맨 URL(http/https)을 클릭 가능한 <a>로 변환. 이미 링크 안이면 건너뜀. 변경 있으면 true.
+function linkifyEditor(el) {
+  try {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+      acceptNode(n) {
+        if (!n.nodeValue || !/https?:\/\//i.test(n.nodeValue)) return NodeFilter.FILTER_REJECT;
+        let p = n.parentNode; while (p && p !== el) { if (p.nodeName === 'A') return NodeFilter.FILTER_REJECT; p = p.parentNode; }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+    const targets = []; let node; while ((node = walker.nextNode())) targets.push(node);
+    const re = /https?:\/\/[^\s<>()]+/gi;
+    let changed = false;
+    for (const t of targets) {
+      const txt = t.nodeValue; re.lastIndex = 0;
+      if (!re.test(txt)) continue;
+      re.lastIndex = 0;
+      const frag = document.createDocumentFragment(); let last = 0, m;
+      while ((m = re.exec(txt))) {
+        if (m.index > last) frag.appendChild(document.createTextNode(txt.slice(last, m.index)));
+        const a = document.createElement('a'); a.href = m[0]; a.textContent = m[0]; frag.appendChild(a);
+        last = m.index + m[0].length;
+      }
+      if (last < txt.length) frag.appendChild(document.createTextNode(txt.slice(last)));
+      t.parentNode.replaceChild(frag, t); changed = true;
+    }
+    return changed;
+  } catch (_) { return false; }
 }
 const NOTE_CAT_PALETTE = ['#ffd6a5', '#caffbf', '#a0c4ff', '#ffc6ff', '#fdffb6', '#9bf6ff', '#ffadad', '#bdb2ff'];
 // 메모 미리보기 메타(첫 이미지 + 본문 스니펫) — id+updatedAt로 캐시해 매 렌더 재계산 방지(목록 가벼움)
@@ -3497,7 +3550,8 @@ function groupNotesByDrop(dragId, targetId) {
   if (!a || !b) return;
   let catId = b.catId;
   if (!catId) {
-    const c = { id: crypto.randomUUID(), name: '새 폴더', color: NOTE_CAT_PALETTE[noteCats.length % NOTE_CAT_PALETTE.length], parentId: null };
+    // 새 폴더는 '놓인 메모 b의 자리(ord)'를 승계 → 만든 그 위치에 생기고, 이후 드래그로 자유 이동
+    const c = { id: crypto.randomUUID(), name: '새 폴더', color: NOTE_CAT_PALETTE[noteCats.length % NOTE_CAT_PALETTE.length], parentId: null, ord: (typeof b.ord === 'number' ? b.ord : maxRootOrd() + 1) };
     noteCats.push(c); catId = c.id; b.catId = catId;
   }
   a.catId = catId;
@@ -3698,6 +3752,16 @@ function openNoteModal(id) {
     titleInput.oninput = () => { nt.title = titleInput.value; nt.updatedAt = new Date().toISOString(); scheduleSave(); };
   }
   editor.oninput = () => { nt.html = serializeNoteEditor(editor); delete nt.text; nt.updatedAt = new Date().toISOString(); scheduleSave(); };
+  // 편집창에서 벗어나면 적어둔 URL을 자동으로 링크화(저장)
+  editor.onblur = () => { if (linkifyEditor(editor)) { nt.html = serializeNoteEditor(editor); nt.updatedAt = new Date().toISOString(); scheduleSave(); } };
+  // 링크 클릭 → 기본 브라우저로 열기(앱 안에서 이동 방지)
+  editor.onclick = (e) => {
+    const a = e.target.closest && e.target.closest('a[href]');
+    if (!a) return;
+    e.preventDefault();
+    const u = a.getAttribute('href') || '';
+    if (/^https?:\/\//i.test(u) && window.api.open && window.api.open.external) window.api.open.external(u);
+  };
   buildNoteToolbar(bar, editor, nt);
   const del = $('#note-modal-del');
   if (del) del.onclick = () => {
@@ -4224,6 +4288,7 @@ async function importData() {
   banner = typeof d.banner === 'string' ? d.banner : '';
   bannerCfg = (d.bannerCfg && typeof d.bannerCfg === 'object') ? { height: 180, zoom: 100, posX: 50, posY: 50, ...d.bannerCfg } : { height: 180, zoom: 100, posX: 50, posY: 50 };
   stickers = arr('stickers');
+  sanitizeMedia(); // 가져온 데이터의 깨진 이미지 주소도 복구
   firedReminders = (d.firedReminders && typeof d.firedReminders === 'object') ? d.firedReminders : {};
   if (d.prefs && typeof d.prefs === 'object') {
     prefs = { theme: 'light', colors: {}, appTitle: '하다', sidebarCollapsed: false, ...d.prefs };
@@ -4823,6 +4888,7 @@ async function init() {
     banner = typeof data.banner === 'string' ? data.banner : '';
     bannerCfg = (data.bannerCfg && typeof data.bannerCfg === 'object') ? { height: 180, zoom: 100, posX: 50, posY: 50, ...data.bannerCfg } : { height: 180, zoom: 100, posX: 50, posY: 50 };
     stickers = arr('stickers');
+    if (sanitizeMedia()) scheduleSave(); // 깨진 이미지 주소(dataata: 등) 1회 자동 복구
   } catch (err) {
     console.error('불러오기 실패:', err);
     events = [];

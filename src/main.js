@@ -1448,6 +1448,13 @@ app.whenReady().then(async () => {
       autoUpdaterRef = autoUpdater; // 트레이 수동 확인용
       autoUpdater.autoDownload = true;
       autoUpdater.autoInstallOnAppQuit = true; // 완전 종료 시에도 적용(백업 경로)
+      autoUpdater.disableDifferentialDownload = true; // 차등(blockmap) 패치 실패 루프 방지 → 항상 전체 설치파일(안정적)
+      // 일시적 오류(네트워크 등)로 조용히 포기하지 않게: 1회 자동 재확인
+      let _upRetried = false;
+      autoUpdater.on('error', (e) => {
+        console.error('업데이트 오류:', (e && e.message) || e);
+        if (!_upRetried) { _upRetried = true; setTimeout(() => { try { autoUpdater.checkForUpdates().catch(() => {}); } catch (_) {} }, 60 * 1000); }
+      });
       autoUpdater.on('update-downloaded', (info) => {
         // 트레이 상주 앱은 창을 닫아도 프로세스가 살아 있어 autoInstallOnAppQuit이 잘 안 걸린다.
         // (사용자는 창만 닫고 다시 열어 같은 프로세스를 포커스 → 앱이 한 번도 진짜 종료되지 않음)
@@ -1465,7 +1472,8 @@ app.whenReady().then(async () => {
         }).then((r) => {
           if (r.response === 0) {
             app.isQuitting = true;
-            setImmediate(() => { try { autoUpdater.quitAndInstall(true, true); } catch (_) {} });
+            // silent 설치가 조용히 실패하면 비silent(설치 마법사 표시)로 폴백 → 완료율↑
+            setImmediate(() => { try { autoUpdater.quitAndInstall(true, true); } catch (_) { try { autoUpdater.quitAndInstall(false, true); } catch (__) {} } });
           }
         }).catch(() => {});
       });

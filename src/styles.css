@@ -1388,6 +1388,7 @@ body.hide-sticker-tools .st-handle { display: none !important; }
 .note-editor ul, .note-editor ol { margin: 4px 0; padding-left: 22px; }
 /* 메모 삽입 이미지/움짤: 너무 커도 폭 맞춰 축소, 작은 건 그대로 — 안 깨지게 */
 .note-editor img { max-width: 100%; height: auto; display: block; border-radius: 8px; margin: 6px 0; }
+.note-editor a { color: var(--accent); text-decoration: underline; cursor: pointer; word-break: break-all; }
 .note-card-preview img { display: none; } /* 카드 미리보기엔 이미지 숨김(텍스트만) */
 
 /* 반응형 */
