@@ -1670,9 +1670,10 @@ function enableFolderDrag(container) {
   if (!container || container.dataset.folderDragBound) return;
   container.dataset.folderDragBound = '1';
   let timer = null, dragging = null, startX = 0, startY = 0, didDrag = false, lastEnd = 0;
-  let pendingItem = null, pendingPid = null, isMouse = false, noteTarget = null, grabDX = 0, grabDY = 0;
+  let pendingItem = null, pendingPid = null, isMouse = false, noteTarget = null, folderTarget = null, grabDX = 0, grabDY = 0;
   const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
   const clearNoteTarget = () => { if (noteTarget) { noteTarget.classList.remove('note-absorb-drop'); noteTarget = null; } };
+  const clearFolderTarget = () => { if (folderTarget) { folderTarget.classList.remove('note-folder-drop'); folderTarget = null; } };
   const applyFollow = (e) => {
     if (!dragging) return;
     dragging.style.transition = 'none'; dragging.style.transform = 'none';
@@ -1723,19 +1724,32 @@ function enableFolderDrag(container) {
       if (!dragging) return;
     }
     didDrag = true; e.preventDefault();
+    const dragId = dragging.dataset.folder;
     const under = document.elementFromPoint(e.clientX, e.clientY);
-    const note = under && under.closest ? under.closest('.note-card') : null;
-    // 흡수는 '메모 카드 가운데(30~70%)'일 때만 — 그래야 메모 위를 지나도 안 잡히고 자유롭게 이동됨
-    let absorb = null;
-    if (note && container.contains(note)) {
-      const r = note.getBoundingClientRect();
+    const hit = under && under.closest ? under.closest('.note-card, .note-folder') : null;
+    // 폴더 위=넓게 '중첩'(가장자리만 빼고), 메모 위=가운데에서만 '흡수'. 그 외엔 자유 재배치.
+    let absorb = null, nest = null;
+    if (hit && hit !== dragging && container.contains(hit)) {
+      const r = hit.getBoundingClientRect();
       const cx = e.clientX - r.left, cy = e.clientY - r.top;
-      if (cx > r.width * 0.3 && cx < r.width * 0.7 && cy > r.height * 0.3 && cy < r.height * 0.7) absorb = note;
+      const isFolder = hit.classList.contains('note-folder');
+      // 폴더는 넉넉하게(좌우 12~88%, 상하 10~90%), 메모는 가운데(30~70%)에서만.
+      const zx0 = isFolder ? 0.12 : 0.3, zx1 = isFolder ? 0.88 : 0.7;
+      const zy0 = isFolder ? 0.1 : 0.3, zy1 = isFolder ? 0.9 : 0.7;
+      const inZone = (cx > r.width * zx0 && cx < r.width * zx1 && cy > r.height * zy0 && cy < r.height * zy1);
+      if (inZone) {
+        if (!isFolder) absorb = hit;
+        else if (canNestFolder(noteCats, dragId, hit.dataset.folder)) nest = hit;
+      }
     }
     if (absorb) {
+      clearFolderTarget();
       if (noteTarget !== absorb) { clearNoteTarget(); noteTarget = absorb; absorb.classList.add('note-absorb-drop'); }
-    } else {
+    } else if (nest) {
       clearNoteTarget();
+      if (folderTarget !== nest) { clearFolderTarget(); folderTarget = nest; nest.classList.add('note-folder-drop'); }
+    } else {
+      clearNoteTarget(); clearFolderTarget();
       // 폴더/메모 전체 사이에서 커서 위치대로 연속 재배치(메모 사이로도 자리 잡음)
       const cards = [...container.querySelectorAll('.note-card, .note-folder')].filter((c) => c !== dragging);
       let ref = null; // 기본: 맨 끝
@@ -1754,6 +1768,11 @@ function enableFolderDrag(container) {
     const folderId = dragging.dataset.folder;
     clearSmooth();
     dragging.classList.remove('dragging'); document.body.classList.remove('reordering');
+    if (folderTarget) { // 다른 폴더 위에 놓음 → 그 폴더의 하위로 중첩
+      const destId = folderTarget.dataset.folder; clearFolderTarget(); clearNoteTarget(); dragging = null; lastEnd = Date.now();
+      if (folderId && destId) moveFolderIntoFolder(folderId, destId);
+      return;
+    }
     if (noteTarget) { // 메모 위에 놓음 → 그 메모를 이 폴더로
       const noteId = noteTarget.dataset.id; clearNoteTarget(); dragging = null; lastEnd = Date.now();
       if (noteId && folderId) moveNoteToFolder(noteId, folderId);
@@ -3524,6 +3543,23 @@ function makeNoteCard(nt) {
 function folderChildCount(id) {
   return notes.filter((n) => n.catId === id).length + noteCats.filter((c) => c.parentId === id).length;
 }
+// 폴더 중첩 가능 여부(순환 방지): dragId를 destId 안으로 넣어도 되는가. destId가 dragId의 자손이면 금지.
+function canNestFolder(cats, dragId, destId) {
+  if (!dragId || !destId || dragId === destId) return false;
+  const list = Array.isArray(cats) ? cats : [];
+  const byId = Object.fromEntries(list.map((c) => [c.id, c]));
+  if (!byId[dragId] || !byId[destId]) return false;
+  let p = byId[destId].parentId, guard = 0; // destId에서 위로 올라가며 dragId 만나면 순환 → 금지
+  while (p && guard++ < 1000) { if (p === dragId) return false; p = byId[p] ? byId[p].parentId : null; }
+  return true;
+}
+// 폴더를 다른 폴더의 하위로 이동
+function moveFolderIntoFolder(dragId, destId) {
+  if (!canNestFolder(noteCats, dragId, destId)) return;
+  const c = noteCats.find((x) => x.id === dragId); if (!c) return;
+  c.parentId = destId;
+  scheduleSave(); renderNotes();
+}
 // 폴더 카드 — 더블클릭하면 폴더 창(팝업)이 열림
 function makeFolderCard(cat) {
   const card = document.createElement('div'); card.className = 'note-folder';
@@ -3537,9 +3573,18 @@ function makeFolderCard(cat) {
   card.addEventListener('dblclick', () => openFolderModal(cat.id));
   card.addEventListener('contextmenu', (e) => {
     e.preventDefault();
-    showCtxMenu(e.clientX, e.clientY, [{ label: '폴더 삭제', danger: true, onClick: () => {
+    const items = [];
+    if (cat.parentId) { // 다른 폴더 안에 든 폴더면 한 단계 밖으로 빼기
+      items.push({ label: '상위로 꺼내기', onClick: () => {
+        const parent = noteCats.find((x) => x.id === cat.parentId);
+        cat.parentId = (parent && parent.parentId) ? parent.parentId : null;
+        scheduleSave(); renderNotes(); if (folderModalId) renderFolderModal();
+      } });
+    }
+    items.push({ label: '폴더 삭제', danger: true, onClick: () => {
       if (confirm('이 폴더를 지울까요? 안의 메모와 하위 폴더는 밖으로 나옵니다.')) deleteFolder(cat.id, false);
-    } }]);
+    } });
+    showCtxMenu(e.clientX, e.clientY, items);
   });
   return card;
 }
