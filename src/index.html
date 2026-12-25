@@ -72,7 +72,7 @@
           <li data-nav data-target="home"><span class="ico" data-icon="home"></span><span>홈</span></li>
           <li data-nav data-target="calendar" class="active"><span class="ico" data-icon="calendar"></span><span>일정</span></li>
           <li data-nav data-target="todos"><span class="ico" data-icon="check"></span><span>투두리스트</span></li>
-          <li data-nav data-target="ledger"><span class="ico" data-icon="wallet"></span><span>가계부</span></li>
+          <li data-nav data-target="ledger"><span class="ico" data-icon="wallet"></span><span>가계부</span><span class="nav-badge" hidden></span></li>
           <li data-nav data-target="deadlines"><span class="ico" data-icon="clock"></span><span>작업 관리</span></li>
           <li data-nav data-target="notes"><span class="ico" data-icon="note"></span><span>메모</span></li>
           <li data-nav data-target="youtube"><span class="ico" data-icon="music"></span><span>음악</span></li>
@@ -220,9 +220,16 @@
             <button class="add-btn" id="ledger-add">+ 내역 추가</button>
           </div>
         </div>
-        <div class="ledger-summary" id="ledger-summary"></div>
-        <div class="ledger-stats" id="ledger-stats" hidden></div>
-        <div class="ledger-list" id="ledger-list"></div>
+        <div class="ledger-2col">
+          <div class="ledger-main">
+            <div class="ledger-list" id="ledger-list"></div>
+          </div>
+          <aside class="ledger-side">
+            <div class="ledger-subalert" id="ledger-subalert" hidden></div>
+            <div class="ledger-summary" id="ledger-summary"></div>
+            <div class="ledger-stats" id="ledger-stats" hidden></div>
+          </aside>
+        </div>
       </section>
 
       <!-- ============ 작업 관리 (마감·커미션·외주 통합) ============ -->

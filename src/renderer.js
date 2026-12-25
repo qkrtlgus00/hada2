@@ -437,10 +437,83 @@ function applySubscriptions() {
   }
   if (changed) scheduleSave();
 }
+// ----- 정액제 결제 알람(앱 안에서만: 사이드바 배지 + 가계부 안내) -----
+// 두 날짜(YYYY-MM-DD) 차이(일수): b - a
+function dayDiff(a, b) { return Math.round((new Date(b + 'T00:00:00') - new Date(a + 'T00:00:00')) / 86400000); }
+// 오늘 기준 다음 결제일 {date, ym} — 이번 달 결제일이 지났으면 다음 달로(월말 넘김 처리는 subDueDate가 함)
+function nextSubDue(sub, todayYmd) {
+  const ym = monthKey(todayYmd);
+  const d = subDueDate(sub, ym);
+  if (d >= todayYmd) return { date: d, ym };
+  const [y, m] = ym.split('-').map(Number);
+  const nym = (m === 12) ? (y + 1) + '-01' : y + '-' + String(m + 1).padStart(2, '0');
+  return { date: subDueDate(sub, nym), ym: nym };
+}
+// 순수: 결제 D-days 이내(기본 3일)이고 아직 이번(해당 달) 반영 안 된 활성 정액제 [{sub,date,diff}]
+function upcomingSubs(subs, todayYmd, days) {
+  days = (days == null) ? 3 : days;
+  const out = [];
+  if (!Array.isArray(subs)) return out;
+  for (const sub of subs) {
+    if (!sub || !sub.active) continue;
+    const nd = nextSubDue(sub, todayYmd);
+    if (sub.startYm && nd.ym < sub.startYm) continue;          // 시작월 이전은 제외
+    if (sub.postedMonths && sub.postedMonths[nd.ym]) continue; // 이미 그 달 반영됨
+    const diff = dayDiff(todayYmd, nd.date);
+    if (diff >= 0 && diff <= days) out.push({ sub, date: nd.date, diff });
+  }
+  return out;
+}
+// 알람 '확인(가계부 열람)' 기록 키 — 정액제별·결제달별 1회
+function subAckKey(subId, ym) { return 'suback:' + subId + ':' + ym; }
+// 아직 '확인' 안 한 임박 정액제만(배지용). 가계부를 열면(markSubsSeen) 사라짐.
+function unseenSubs() {
+  const today = ymd(new Date());
+  return upcomingSubs(subscriptions, today).filter((u) => !firedReminders[subAckKey(u.sub.id, nextSubDue(u.sub, today).ym)]);
+}
+// 가계부를 보면 현재 임박분을 '확인함'으로 기록 → 배지 사라짐(다음 결제달엔 다시 뜸)
+function markSubsSeen() {
+  const today = ymd(new Date());
+  const now = Date.now();
+  let changed = false;
+  for (const u of upcomingSubs(subscriptions, today)) {
+    const k = subAckKey(u.sub.id, nextSubDue(u.sub, today).ym);
+    if (!firedReminders[k]) { firedReminders[k] = now; changed = true; }
+  }
+  if (changed) scheduleSave();
+}
+// 사이드바 '가계부' 버튼 오른쪽 위 배지(아직 확인 안 한 임박 건수)
+function updateLedgerAlarmBadge() {
+  const li = [...document.querySelectorAll('[data-nav]')].find((n) => n.dataset.target === 'ledger');
+  if (!li) return;
+  let b = li.querySelector('.nav-badge');
+  if (!b) { b = document.createElement('span'); b.className = 'nav-badge'; li.appendChild(b); }
+  const n = unseenSubs().length;
+  if (n > 0) { b.textContent = n > 9 ? '9+' : String(n); b.hidden = false; }
+  else { b.textContent = ''; b.hidden = true; }
+}
+// 가계부 화면 상단 '곧 결제 예정' 안내(앱 안 알람)
+function renderSubAlert() {
+  const box = $('#ledger-subalert'); if (!box) return;
+  box.innerHTML = '';
+  const up = upcomingSubs(subscriptions, ymd(new Date())).sort((a, b) => a.diff - b.diff);
+  if (!up.length) { box.hidden = true; return; }
+  const head = document.createElement('span'); head.className = 'subalert-head'; head.textContent = '🔔 곧 결제 예정';
+  box.appendChild(head);
+  for (const { sub, date, diff } of up) {
+    const parts = date.split('-');
+    const when = diff === 0 ? '오늘' : diff + '일 뒤';
+    const chip = document.createElement('span'); chip.className = 'subalert-item';
+    chip.textContent = `${sub.name || '정액제'} · ${Number(parts[1])}/${Number(parts[2])} (${when}) · ${formatWon(Number(sub.amount) || 0)}`;
+    box.appendChild(chip);
+  }
+  box.hidden = false;
+}
 function openSubsModal() { renderSubsList(); const m = $('#subs-modal'); if (m) m.hidden = false; }
 function closeSubsModal() { const m = $('#subs-modal'); if (m) m.hidden = true; }
 function renderSubsList() {
   const list = $('#subs-list'); if (!list) return;
+  updateLedgerAlarmBadge(); renderSubAlert(); // 정액제 변경 즉시 배지·안내 반영
   list.innerHTML = '';
   if (!subscriptions.length) { list.innerHTML = '<div class="empty-hint">등록된 정액제가 없어요.</div>'; return; }
   for (const sub of subscriptions) {
@@ -2410,6 +2483,19 @@ function rolloverTodos() {
   }
   return carried;
 }
+// 오늘에서 한 달 전 날짜 문자열(미룸 보관 창 경계)
+function monthAgoStr(today) {
+  const [y, m, d] = today.split('-').map(Number);
+  return ymd(new Date(y, m - 2, d)); // m은 1~12 → (m-1)이 당월, 한 달 전은 (m-2)
+}
+// 배치55: 한 달 넘은 '자동 복제본'(carriedFrom)만 정리 → 미룸은 계속 따라오되 용량은 최대 한달치로 제한.
+// 완료분·사용자가 직접 만든 원본(carriedFrom 없음)은 보존(유실 0).
+function pruneOldCarried() {
+  const cut = monthAgoStr(ymd(new Date()));
+  const before = todos.length;
+  todos = todos.filter((t) => !(t && t.carriedFrom && !t.done && (!t.repeat || t.repeat === 'none') && t.date && t.date < cut));
+  return todos.length !== before;
+}
 // 자정을 넘겼으면 롤오버 + (오늘을 보고 있었으면) 선택일 전진 후 재렌더
 function maybeRollDay() {
   const today = ymd(new Date());
@@ -2417,8 +2503,9 @@ function maybeRollDay() {
   const wasOnToday = (selectedDay === dayCursor);
   dayCursor = today;
   const moved = rolloverTodos();
+  const pruned = pruneOldCarried(); // 한 달 넘은 복제본 정리(용량 제한)
   if (wasOnToday) selectedDay = today;
-  if (moved) scheduleSave();
+  if (moved || pruned) scheduleSave();
   render();
   renderTodos(); // 투두리스트 탭도 자정 롤오버 반영
 }
@@ -2477,6 +2564,12 @@ function renderTodos() {
     del.addEventListener('click', () => { todos = todos.filter((x) => x.id !== t.id); scheduleSave(); renderTodos(); });
     li.append(cb, sp);
     if (t.repeat && t.repeat !== 'none') { const rb = document.createElement('em'); rb.className = 'todo-rep-badge'; rb.textContent = (RULE_LABEL[t.repeat] || '반복'); li.appendChild(rb); }
+    if (t.carriedFrom && !done) { // 미룸으로 넘어온 항목 표시
+      const car = document.createElement('em');
+      car.style.cssText = 'font-size:11px;opacity:.6;font-style:normal;margin-left:6px;white-space:nowrap';
+      car.textContent = '밀림';
+      li.appendChild(car);
+    }
     li.appendChild(del); list.appendChild(li);
   }
   renderAchievement(); // 선택한 달 기준 달성도 섹션
@@ -2839,6 +2932,9 @@ function renderLedgerStats(ym) {
 }
 function renderLedger() {
   applySubscriptions(); // 정액제 → 이번 달 지출 자동 반영(중복 방지)
+  renderSubAlert();   // 가계부 화면엔 임박분 안내(전체)는 계속 보여줌
+  markSubsSeen();     // 가계부를 봤으니 '확인' 처리 → 배지 사라짐
+  updateLedgerAlarmBadge();
   const monthEl = $('#ledger-month');
   if (monthEl && !monthEl.value) monthEl.value = monthKey(ymd(new Date()));
   const ym = (monthEl && monthEl.value) || monthKey(ymd(new Date()));
@@ -3291,12 +3387,40 @@ function imgDel(id) {
     } catch (_) { resolve(false); }
   }));
 }
-// 읽은 레코드 캐시(세션 내) — 같은 사진을 매번 idb서 다시 안 읽게
+// 읽은 이미지 레코드 캐시(세션 내, 용량 상한 LRU) — 같은 사진 재조회 방지 + RAM 상한.
+// 목록 썸네일은 thumb만 보관해(원본 base64를 RAM에 안 남김) 많이 둘러봐도 메모리가 상한 안에서만 쓰임.
 const imgRecCache = new Map();
+let imgCacheBytes = 0;
+const IMG_CACHE_MAX = 24 * 1024 * 1024; // ≈24MB 넘으면 오래된 것부터 버림
+function recBytes(rec) { return rec ? ((rec.dataUrl ? rec.dataUrl.length : 0) + (rec.thumb ? rec.thumb.length : 0)) : 0; }
+function cacheGet(id) {
+  if (!imgRecCache.has(id)) return undefined;
+  const rec = imgRecCache.get(id);
+  imgRecCache.delete(id); imgRecCache.set(id, rec); // 최근 사용으로 재삽입(LRU)
+  return rec;
+}
+function cacheSet(id, rec) {
+  if (imgRecCache.has(id)) { imgCacheBytes -= recBytes(imgRecCache.get(id)); imgRecCache.delete(id); }
+  imgRecCache.set(id, rec); imgCacheBytes += recBytes(rec);
+  for (const k of imgRecCache.keys()) { // 상한 초과분 제거(방금 넣은 id는 보호)
+    if (imgCacheBytes <= IMG_CACHE_MAX) break;
+    if (k === id) continue;
+    imgCacheBytes -= recBytes(imgRecCache.get(k)); imgRecCache.delete(k);
+  }
+}
 async function resolveImg(id, kind) {
   if (!id) return '';
-  let rec = imgRecCache.get(id);
-  if (rec === undefined) { rec = await imgGet(id); imgRecCache.set(id, rec); }
+  let rec = cacheGet(id);
+  if (rec === undefined) {
+    const full = await imgGet(id);
+    if (!full) { cacheSet(id, null); return ''; } // 없는 이미지: 바이트0로 캐시해 재조회 방지
+    if (kind === 'thumb' && full.thumb) rec = { thumb: full.thumb, dataUrl: '', _thumbOnly: true }; // 목록: 썸네일만
+    else rec = full;                                                                                 // 에디터/열기: 전체
+    cacheSet(id, rec);
+  } else if (rec && rec._thumbOnly && kind !== 'thumb') {
+    const full = await imgGet(id); // full 필요한데 썸네일만 캐시됨 → 전체 재조회(드묾)
+    if (full) { rec = full; cacheSet(id, rec); }
+  }
   if (!rec) return '';
   return (kind === 'thumb' && rec.thumb) ? rec.thumb : rec.dataUrl;
 }
@@ -3309,7 +3433,7 @@ async function storeNoteImage(fullDataUrl) {
   if (thumb === full) thumb = ''; // 이미 작으면 thumb 생략(full 사용)
   const id = await imgPut(full, thumb);
   if (!id) return null;
-  imgRecCache.set(id, { id, dataUrl: full, thumb });
+  cacheSet(id, { id, dataUrl: full, thumb });
   return id;
 }
 // 저장용 직렬화: 에디터 html에서 참조이미지(data-img)의 표시용 src를 제거(참조만 남김).
@@ -4317,6 +4441,7 @@ async function importData() {
   const arr = (k) => (Array.isArray(d[k]) ? d[k] : []);
   events = Array.isArray(d.events) ? d.events : migrate(d);
   todos = arr('todos'); recurring = arr('recurring'); ledger = arr('ledger');
+  migrateTodoDates(); pruneOldCarried(); // 가져온 할일: date 보정 + 한 달 넘은 복제본 정리(용량↓)
   migrateLedgerTypes(); // 가져온 데이터의 레거시 빚/비표준 type → 수입/지출로 복구
   subscriptions = arr('subscriptions'); noteCats = arr('noteCats');
   migrateRecurringToEvents(); // 반복 목록 → 반복 일정 1회 이전
@@ -4577,7 +4702,7 @@ function bindUI() {
   const ac = $('#pref-todo-autocarry');
   if (ac) ac.addEventListener('change', () => {
     prefs.autoCarry = ac.checked; scheduleSave();
-    if (ac.checked && rolloverTodos()) { scheduleSave(); renderTodos(); render(); } // 켜는 순간 밀린 할일을 오늘로 반영
+    if (ac.checked) { rolloverTodos(); pruneOldCarried(); scheduleSave(); renderTodos(); render(); } // 켜는 순간 밀린 할일 반영
   });
   // 글꼴 추가
   const fontAdd = $('#font-add');
@@ -4915,7 +5040,8 @@ async function init() {
     const arr = (k) => (data && Array.isArray(data[k])) ? data[k] : [];
     todos = arr('todos');
     migrateTodoDates(); // 옛 할일에 date 채움
-    if (rolloverTodos()) scheduleSave(); // 앱이 꺼진 사이 자정을 넘겼으면 미완료 할일 오늘로 이동
+    if (rolloverTodos()) scheduleSave(); // 미완료 과거 할일을 오늘로 복제(미룸)
+    if (pruneOldCarried()) scheduleSave(); // 한 달 넘은 복제본 정리 → 용량 최대 한달치(그동안 쌓인 중복도 여기서 정리)
     recurring = arr('recurring');
     migrateRecurringToEvents(); // 반복 목록 → 반복 일정 1회 이전
     ledger = arr('ledger');
@@ -5009,12 +5135,13 @@ async function init() {
 
   setView('calendar'); // 초기 뷰 색(--view-accent) 적용 + hidden 상태 정합 (스티커도 setView에서 렌더됨)
   render();
+  updateLedgerAlarmBadge(); // 시작 시 정액제 결제 임박 배지(어느 뷰든 보이게)
 
   // 저장된 음량을 메인 프로세스에 전달 (다음 재생부터 적용)
   if (window.api.youtube && window.api.youtube.setVolume) window.api.youtube.setVolume(prefs.ytVolume);
 
   if (nowTimer) clearInterval(nowTimer);
-  nowTimer = setInterval(() => { maybeRollDay(); renderNowLine(); }, 60 * 1000);
+  nowTimer = setInterval(() => { maybeRollDay(); renderNowLine(); updateLedgerAlarmBadge(); }, 60 * 1000);
   // 일정·마감 알림 스케줄러 (30초 주기)
   if (reminderTimer) clearInterval(reminderTimer);
   reminderTimer = setInterval(checkReminders, 30 * 1000);

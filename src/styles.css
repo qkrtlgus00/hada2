@@ -952,6 +952,25 @@ input[type="color"]::-webkit-color-swatch { border: none; border-radius: 7px; }
 .file-ico .ic-svg { width: 20px; height: 20px; }
 
 /* ===== 가계부 ===== */
+/* ===== 가계부 2단 배치(배치 시안 1): 목록 좌 · 요약/분석 우 ===== */
+.ledger-2col { display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(260px, 1fr); gap: 20px; align-items: start; }
+.ledger-main { min-width: 0; }
+.ledger-side { position: sticky; top: 8px; display: flex; flex-direction: column; }
+/* 우측 열에선 요약 타일을 세로로 쌓음(좁아도 또렷하게) */
+.ledger-side .ledger-summary { flex-direction: column; flex-wrap: nowrap; }
+.ledger-side .lsum { flex: 0 0 auto; }
+.ledger-side .ledger-subalert { margin-bottom: 12px; }
+/* 좁은 우측 열에서 분석 패널이 넘치지 않게 */
+.ledger-side .lstat-panels { gap: 14px; }
+.ledger-side .lstat-panel { flex: 1 1 100%; min-width: 0; }
+/* 우측 열에선 도넛(+범례)을 가운데로 */
+.ledger-side .lstat-body { justify-content: center; }
+/* 좁은 화면: 한 열로 접고 요약/분석을 위로 */
+@media (max-width: 920px) {
+  .ledger-2col { grid-template-columns: 1fr; }
+  .ledger-side { position: static; order: -1; }
+  .ledger-side .ledger-summary { flex-direction: row; flex-wrap: wrap; }
+}
 .ledger-summary { display: flex; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
 .lsum { flex: 1 1 120px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
 .lsum span { color: var(--text-dim); font-size: calc(12px * var(--fs)); }
@@ -1398,4 +1417,31 @@ body.hide-sticker-tools .st-handle { display: none !important; }
   .side-nav li { justify-content: center; }
   .cal-layout { flex-direction: column; }
   .schedule-detail { width: auto; border-left: none; max-height: 40vh; }
+}
+
+/* ===== 정액제 결제 알람(배치55): 사이드바 배지 + 가계부 안내 ===== */
+.side-nav li { position: relative; } /* 배지 기준점 */
+.nav-badge {
+  position: absolute; top: 6px; right: 10px;
+  min-width: 16px; height: 16px; padding: 0 4px;
+  display: inline-flex; align-items: center; justify-content: center;
+  background: var(--danger, #e5484d); color: #fff;
+  font-size: 10px; font-weight: 800; line-height: 1;
+  border-radius: 999px; box-shadow: 0 0 0 2px var(--sidebar, var(--panel, #fff));
+  pointer-events: none;
+}
+/* 접힌 사이드바에서도 배지는 보여야 함(span:not(.ico) 숨김 규칙 override) */
+.sidebar.collapsed .side-nav li span.nav-badge:not(.ico) { display: inline-flex; top: 8px; right: 8px; }
+.ledger-subalert {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin: 0 0 12px; padding: 10px 12px;
+  background: color-mix(in srgb, var(--danger, #e5484d) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--danger, #e5484d) 35%, transparent);
+  border-radius: 10px;
+}
+.subalert-head { font-weight: 800; color: var(--danger, #e5484d); margin-right: 2px; }
+.subalert-item {
+  font-size: 13px; padding: 3px 8px; border-radius: 999px;
+  background: var(--surface-2, #f3f6fc); color: var(--text, #1e2430);
+  border: 1px solid var(--border-2, #e1e5ee); white-space: nowrap;
 }
